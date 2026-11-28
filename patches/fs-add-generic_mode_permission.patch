@@ -33,10 +33,11 @@ behind a preempted reader, had sweeps of 1.2 to 1.8 seconds where 17ms is
 normal.  With patch 2 its longest sweep was 29ms if it only opened the
 files, and with patch 3 also if it called stat() on each first.
 
-Not covered: a lookup through a kernfs symlink (everything under
-/sys/class) still leaves RCU walk, as do lookups of names which are not
-in the dcache.  readdir is untouched.  Many processes opening the same
-file are limited by a per-file mutex and gained nothing.
+Other kernfs scalability issues which are not addressed in this series: a
+lookup through a kernfs symlink (everything under /sys/class) still leaves
+RCU walk, as do lookups of names which are not in the dcache.  readdir is
+untouched.  Many processes opening the same file are limited by a per-file
+mutex and gained nothing.
 
 This is on top of Shakeel Butt's "kernfs: stop taking kernfs_iattr_rwsem
 for writing in mkdir/rmdir" [1].
@@ -52,16 +53,19 @@ Add generic_mode_permission(), which takes the mode, uid and gid by value.
 It makes the checks which generic_permission() makes for an inode without
 POSIX ACLs.
 
-The capability half of generic_permission() moves into
-dac_override_permission(), which both functions call.  The mode-bit half
-is acl_permission_check(), and that is left alone because of the care
-which has gone into its fast path.  generic_mode_permission() repeats the
-few lines of it which do not concern ACLs.
+This is purely an addition.  generic_permission() and
+acl_permission_check() are not changed, so nothing changes for existing
+callers.
 
-No change is intended for existing callers.  The only difference for them
-is that generic_permission() now maps the inode's uid and gid before it
-calls ns_capable() instead of after, on the path where the mode bits have
-already refused access.
+The cost is duplication.  generic_mode_permission() repeats the few lines
+of acl_permission_check() which do not concern ACLs, and
+dac_override_permission() is a copy of the capability checks in the
+second half of generic_permission().
+
+This was done for clarity: the patch only adds code and is easy to review.
+Cleaning up the duplication is a mechanical followup.  generic_permission()
+can call dac_override_permission() too, which leaves one copy of the
+capability checks.
 
 Link: https://lore.kernel.org/20261118220154.2965621-1-shakeel.butt@linux.dev [1]
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
@@ -81,6 +85,8 @@ What changed, all from Tejun's review of 28 November:
 - New patch 1.  kernfs no longer runs generic_permission() on the inode.
   It reads the mode and owner from the node and passes them to this
   helper.  The comment which was added to generic_permission() is gone.
+  The helper is an addition only: no existing line of fs/namei.c
+  changes.
 - Patch 2: setattr's write section has preemption off and uses the
   ordinary seqcount operations.  The iattrs allocation and the time
   update moved out of it.  The reader is the ordinary retry loop.
@@ -115,15 +121,15 @@ Things you should know:
 - Patch 2 keeps your sign-off, since you put it there.  Patches 1 and 3
   have none.
 
- fs/namei.c         |  119 ++++++++++++++++++++++++++++++++-----------
+ fs/namei.c         |   88 +++++++++++++++++++++++++++++++++++++++++++
  include/linux/fs.h |    3 +
- 2 files changed, 92 insertions(+), 30 deletions(-)
+ 2 files changed, 91 insertions(+)
 
 --- a/fs/namei.c~fs-add-generic_mode_permission
 +++ a/fs/namei.c
-@@ -496,6 +496,52 @@ static int acl_permission_check(const st
- 	return (mask & ~mode) ? -EACCES : 0;
+@@ -564,6 +564,94 @@ int generic_permission(const struct mnt_
  }
+ EXPORT_SYMBOL(generic_permission);
  
 +/* capable_wrt_inode_uidgid() for an owner which is not read from an inode */
 +static bool capable_wrt_vfsuidgid(vfsuid_t vfsuid, vfsgid_t vfsgid, int cap)
@@ -136,7 +142,8 @@ Things you should know:
 +
 +/*
 + * The mode bits refused @mask.  Can the caller's capabilities override
-+ * them?
++ * them?  This is a copy of the second half of generic_permission(), for
++ * an owner which is passed by value.  Keep the two the same.
 + */
 +static int dac_override_permission(vfsuid_t vfsuid, vfsgid_t vfsgid,
 +				   umode_t mode, int mask)
@@ -171,47 +178,6 @@ Things you should know:
 +	return -EACCES;
 +}
 +
- /**
-  * generic_permission -  check for access rights on a Posix-like filesystem
-  * @idmap:	idmap of the mount the inode was found from
-@@ -530,39 +576,52 @@ int generic_permission(const struct mnt_
- 	if (ret != -EACCES)
- 		return ret;
- 
--	if (S_ISDIR(inode->i_mode)) {
--		/* DACs are overridable for directories */
--		if (!(mask & MAY_WRITE))
--			if (capable_wrt_inode_uidgid(idmap, inode,
--						     CAP_DAC_READ_SEARCH))
--				return 0;
--		if (capable_wrt_inode_uidgid(idmap, inode,
--					     CAP_DAC_OVERRIDE))
--			return 0;
--		return -EACCES;
--	}
-+	return dac_override_permission(i_uid_into_vfsuid(idmap, inode),
-+				       i_gid_into_vfsgid(idmap, inode),
-+				       inode->i_mode, mask);
-+}
-+EXPORT_SYMBOL(generic_permission);
- 
--	/*
--	 * Searching includes executable on directories, else just read.
--	 */
--	mask &= MAY_READ | MAY_WRITE | MAY_EXEC;
--	if (mask == MAY_READ)
--		if (capable_wrt_inode_uidgid(idmap, inode,
--					     CAP_DAC_READ_SEARCH))
--			return 0;
--	/*
--	 * Read/write DACs are always overridable.
--	 * Executable DACs are overridable when there is
--	 * at least one exec bit set.
--	 */
--	if (!(mask & MAY_EXEC) || (inode->i_mode & S_IXUGO))
--		if (capable_wrt_inode_uidgid(idmap, inode,
--					     CAP_DAC_OVERRIDE))
--			return 0;
 +/**
 + * generic_mode_permission - check access rights against a mode and an owner
 + * @idmap:	idmap of the mount the object was found from
@@ -246,17 +212,16 @@ Things you should know:
 +		bits >>= 6;
 +	else if ((want & (bits ^ (bits >> 3))) && vfsgid_in_group_p(vfsgid))
 +		bits >>= 3;
- 
--	return -EACCES;
++
 +	if (!(want & ~bits))
 +		return 0;
 +
 +	return dac_override_permission(vfsuid, vfsgid, mode, mask);
- }
--EXPORT_SYMBOL(generic_permission);
- 
++}
++
  /**
   * do_inode_permission - UNIX permission checking
+  * @idmap:	idmap of the mount the inode was found from
 --- a/include/linux/fs.h~fs-add-generic_mode_permission
 +++ a/include/linux/fs.h
 @@ -2723,6 +2723,9 @@ int notify_change(const struct mnt_idmap
