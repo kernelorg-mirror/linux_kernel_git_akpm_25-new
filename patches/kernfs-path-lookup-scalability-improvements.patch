@@ -2,100 +2,50 @@ From: Andrew Morton <akpm@linux-foundation.org>
 Subject: kernfs: path lookup scalability improvements
 Date: Tue, 24 Nov 2026 22:00:14 -0800
 
-Patch series "kernfs: lockless path lookup and stat()".
-
-A path lookup in sysfs or cgroupfs leaves RCU walk at its first kernfs
-component and then takes kernfs_iattr_rwsem for reading in every directory
-of the path.  There is one of those rwsems per filesystem.  stat() takes
-it once more in ->getattr().
-
-That costs scalability: however many CPUs are doing lookups, each of these
-filesystems manages about 1.5 million per second in total.  And it costs
-reliability: one reader which is preempted while it holds the rwsem, plus
-one chown() waiting for it, stalls every other lookup and stat() in the
-filesystem.
-
-Patch 1 keeps lookups of cached paths in RCU walk, with no kernfs lock.
-Patch 2 makes ->getattr() lockless in the same way.
-
-In a 64-CPU guest with 64 processes, each using a different cgroup file,
-patch 1 made access() 49x faster, open() and close() 22x faster and stat()
-13x faster.  Patch 2 made stat() a further 3x faster.  A process running
-alone gained 23% to 46% from patch 1 and nothing from patch 2.
-
-A single process reading the files of 500 cgroups, while a chown() waited
-behind a preempted reader, had sweeps of 1.2 to 1.8 seconds where 17ms is
-normal.  With patch 1 its longest sweep was 29ms if it only opened the
-files, and with patch 2 also if it called stat() on each first.
-
-Not covered: a lookup through a kernfs symlink (everything under
-/sys/class) still leaves RCU walk, as do lookups of names which are not
-in the dcache.  readdir is untouched.  Many processes opening the same
-file are limited by a per-file mutex and gained nothing.
-
-The permission and stat() results were checked while the owner of a
-directory was being changed, more than 100 million times each, with no
-wrong result, and each check has a negative control which fails.  Lockdep,
-KASAN and PREEMPT_RT kernels reported nothing.
-
-This is on top of Shakeel Butt's "kernfs: stop taking kernfs_iattr_rwsem
-for writing in mkdir/rmdir" [1].
-
-
-This patch (of 2):
-
 Improve kernfs scalability by keeping path lookups in RCU walk, which
 takes kernfs_iattr_rwsem and the dentry reference counts out of them.
 Throughput improvements of more than 40x were measured for highly
-contended workloads in a 64-CPU guest.
+contended workloads in a 64-CPU guest, with the previous version of this
+patch.
 
 The main work happens in kernfs_iop_permission() and
-kernfs_dop_revalidate().  The latter simply stops refusing RCU walk.  In
-the former the inode's mode/uid/gid are checked against the kernfs_node's
-under a new per-fs seqcount.  If they match then the inode needs no
-refresh and we avoid taking kernfs_iattr_rwsem.  So
+kernfs_dop_revalidate().  The latter simply stops refusing RCU walk.  The
+former now reads the kernfs_node's mode/uid/gid under a new per-fs
+seqcount and makes its decision from those, without kernfs_iattr_rwsem.
+So
 
-        seq = raw_read_seqcount(&root->iattr_seq);
-        if (seq is odd)
-                slowpath;       /* a setattr is in progress */
-        if (inode's mode/uid/gid != kernfs_node's mode/uid/gid)
+        do {
+                seq = read_seqcount_begin(&root->iattr_seq);
+                mode/uid/gid = kernfs_node's mode/uid/gid;
+        } while (read_seqcount_retry(&root->iattr_seq, seq));
+
+        if (inode's mode/uid/gid != mode/uid/gid)
                 slowpath;
-        ret = generic_permission();
-        if (read_seqcount_retry(&root->iattr_seq, seq))
-                slowpath;
-        return ret;
+        return generic_mode_permission(mode, uid, gid, mask);
 
 where the slowpath leaves RCU walk, takes kernfs_iattr_rwsem and refreshes
-the inode, as before.
+the inode's copies, which other parts of the VFS still read.  The
+permission decision itself does not use the inode.
 
-The tricky part is kernfs_iop_permission()'s call of
-kernfs_permission_lockless().  This lockless comparison is safe due to
-three observed behaviors.  These behaviors introduce some fragility - they
-must be preserved.
+setattr changes a node's mode and owner inside a write section of the
+seqcount, with preemption disabled.
 
-1: Every change to a visible node's mode or owner goes through
-   __kernfs_setattr() with kernfs_iattr_rwsem held for writing, inside a
-   write section of the seqcount.  The only other store to the inode's
-   copies is kernfs_refresh_inode() copying from the node under the read
-   lock.
+This is safe due to two observed behaviors.  They introduce some
+fragility - they must be preserved.
 
-   Comments were added to these sites to explain the dependency.
+1: Every change to a visible node's mode or owner is made by
+   kernfs_setattr_locked(), with kernfs_iattr_rwsem held for writing,
+   inside the write section.
+
+   A comment was added there to explain the dependency.
 
 2: The node, its iattrs and the root are all freed through RCU.
 
    Comments were added to these sites to explain the dependency.
 
-3: generic_permission() consults only the mode, uid and gid of the
-   inode.  True for kernfs because it has no POSIX ACLs.
-
-   This is an expansion of generic_permission()'s contract.  A comment
-   was added to generic_permission() to explain this, with a reference
-   to kernfs.
-
 Detailed performance and correctness testing results are presented below
 this patch's "---" so they can be viewed via this patch's Link:.
 
-Link: https://lore.kernel.org/20261118220154.2965621-1-shakeel.butt@linux.dev [1]
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
 Cc: Greg Kroah-Hartman <gregkh@linuxfoundation.org>
 Cc: Tejun Heo <tj@kernel.org>
@@ -103,11 +53,14 @@ Cc: Christian Brauner <brauner@kernel.org>
 Cc: Shakeel Butt <shakeel.butt@linux.dev>
 Cc: Ian Kent <raven@themaw.net>
 Cc: Imran Khan <imran.f.khan@oracle.com>
-Cc: Al Viro <viro@zeniv.linux.org.uk>
-Cc: Jan Kara <jack@suse.cz>
 ---
 
 DETAILED DESCRIPTION AND RESULTS
+
+The figures and the correctness results in this section are from the
+previous version of this patch, which ran generic_permission() on the
+inode inside a raw seqcount read section.  They have not been re-measured
+on this version.
 
 Let path lookups in sysfs and cgroupfs stay in RCU walk, so that looking
 up a file which is already in the dcache takes no locks and no references,
@@ -314,29 +267,26 @@ inode at any time.  It also reads kernfs_super_info.ns, and an RCU walk
 can still be inside a superblock which is being killed, so free the
 kernfs_super_info with kfree_rcu().
 
-kernfs_iop_permission() refreshes the inode from its kernfs_node and then
-calls generic_permission(), which looks only at the mode and the owner.
-So compare those in the inode with those in the node.  If they are the
-same there is nothing to refresh, and the check can be made without the
-lock, in RCU walk and in ref walk.  If they differ, do what was done
-before: return -ECHILD in RCU walk, take the lock and refresh otherwise.
+kernfs_iop_permission() used to refresh the inode's mode and owner from
+its kernfs_node under kernfs_iattr_rwsem and then call
+generic_permission() on the inode.  Now it reads the mode, uid and gid
+from the node and passes them to generic_mode_permission().  The decision
+does not depend on the inode's copies.
 
-The comparison on its own is not enough.  chown() changes the uid and the
-gid of the node and then those of the inode.  A check which compared
-before the chown() and looked at the inode half way through it would see
-the new uid with the old gid, and could allow what neither owner allows.
-So chmod() and chown() are now made inside a write section of a new
-per-root seqcount, still under kernfs_iattr_rwsem, and the lockless check
-is a read section of it.  The reader never waits for a writer: if a write
-section is running, or one started during the check, it falls back to the
-lock.  That is why the raw seqcount operations are used and why the write
-section is allowed to sleep.
+The three have to be read as a set.  chown() changes the uid and then the
+gid, and a check which saw the new uid with the old gid could allow what
+neither owner allows.  So setattr changes them inside a write section of a
+new per-root seqcount, still under kernfs_iattr_rwsem, and
+kernfs_read_mode_owner() reads them in the usual retry loop.  Preemption
+is off in the write section, so a reader never has long to wait.  The
+iattrs are allocated before it and the times, which take a lock, are set
+after it.
 
-kernfs_refresh_inode() still stores the mode and owner in the inode with
-kernfs_iattr_rwsem held for read and no write section.  It copies them
-from the node, which cannot change while that lock is held, so during a
-lockless check it can only store the values which the check has just
-found there.
+The rest of the VFS still reads the inode's copies, so they are still
+kept up to date.  If kernfs_iop_permission() finds them different from
+what it read from the node, it takes kernfs_iattr_rwsem and refreshes
+them, leaving RCU walk first.  That only happens after a setattr which
+was not made through that inode.
 
 Every lockless check reads the seqcount, and only setattr (chmod(),
 chown() and the like) writes it.  The locks in struct kernfs_root are
@@ -371,7 +321,8 @@ and [1] deal with those.  For a single monitor this patch is worth about
 5% (the monitor-sweep tests), and it takes the monitor's lookups out of
 the queue for that lock.
 
-Correctness was tested on the same two kernels in 64-CPU guests.  A
+Correctness of the previous version was tested on the same two kernels
+in 64-CPU guests.  A
 directory of mode 0007 had its owner flipped between 1000:2000 and
 2000:1000 while a process with uid 1000 and gid 1000, which must always be
 refused, looked up a name in it: 35.6 million chown() calls and 125.6
@@ -426,12 +377,11 @@ Link: https://lore.kernel.org/20240109214828.252092-4-tj@kernel.org [9]
 Link: https://lore.kernel.org/20250213145023.2820193-1-bigeasy@linutronix.de [10]
 Link: https://lore.kernel.org/20260913021453.21507-1-shakeel.butt@linux.dev [11]
 
- fs/kernfs/dir.c             |   20 ++++-
- fs/kernfs/inode.c           |  123 ++++++++++++++++++++++++++++++----
- fs/kernfs/kernfs-internal.h |   13 +++
+ fs/kernfs/dir.c             |   24 +++--
+ fs/kernfs/inode.c           |  162 ++++++++++++++++++++++++++++------
+ fs/kernfs/kernfs-internal.h |   13 ++
  fs/kernfs/mount.c           |    5 -
- fs/namei.c                  |    5 +
- 5 files changed, 149 insertions(+), 17 deletions(-)
+ 4 files changed, 171 insertions(+), 33 deletions(-)
 
 --- a/fs/kernfs/dir.c~kernfs-path-lookup-scalability-improvements
 +++ a/fs/kernfs/dir.c
@@ -440,7 +390,7 @@ Link: https://lore.kernel.org/20260913021453.21507-1-shakeel.butt@linux.dev [11]
  EXPORT_SYMBOL_GPL(kernfs_get);
  
 +/*
-+ * kernfs_permission_lockless() reads the node and its iattrs in RCU walk.  Both
++ * kernfs_iop_permission() reads the node and its iattrs in RCU walk.  Both
 + * must be freed here, after a grace period, and not before.
 + */
  static void kernfs_free_rcu(struct rcu_head *rcu)
@@ -450,7 +400,7 @@ Link: https://lore.kernel.org/20260913021453.21507-1-shakeel.butt@linux.dev [11]
  		/* just released the root kn, free @root too */
  		idr_destroy(&root->ino_idr);
  		simple_xattr_cache_cleanup(&root->xa_cache);
-+		/* kernfs_permission_lockless() reads @root in RCU walk */
++		/* kernfs_iop_permission() reads @root in RCU walk */
  		kfree_rcu(root, rcu);
  	}
  }
@@ -462,7 +412,7 @@ Link: https://lore.kernel.org/20260913021453.21507-1-shakeel.butt@linux.dev [11]
  	init_rwsem(&root->kernfs_supers_rwsem);
  	INIT_LIST_HEAD(&root->supers);
  	rwlock_init(&root->kernfs_rename_lock);
-@@ -1175,14 +1181,20 @@ static int kernfs_dop_revalidate(struct
+@@ -1175,14 +1181,22 @@ static int kernfs_dop_revalidate(struct
  				 struct dentry *dentry, unsigned int flags)
  {
  	struct kernfs_node *parent = dir->i_private;
@@ -472,6 +422,8 @@ Link: https://lore.kernel.org/20260913021453.21507-1-shakeel.butt@linux.dev [11]
  
 -	if (flags & LOOKUP_RCU)
 -		return -ECHILD;
++	guard(rcu)();
++
 +	/*
 +	 * This can be called in RCU walk: nothing below sleeps or takes a
 +	 * lock.  The dentry can then lose its inode at any time, so read
@@ -486,183 +438,241 @@ Link: https://lore.kernel.org/20260913021453.21507-1-shakeel.butt@linux.dev [11]
  		/*
  		 * If the kernfs parent node has changed discard and proceed to
  		 * ->lookup.
-@@ -1196,7 +1208,7 @@ static int kernfs_dop_revalidate(struct
+@@ -1196,9 +1210,7 @@ static int kernfs_dop_revalidate(struct
  		return !kernfs_dir_changed(parent, dentry);
  	}
  
 -	kn = kernfs_dentry_node(dentry);
+-
+-	guard(rcu)();
 +	kn = inode->i_private;
  
- 	guard(rcu)();
- 
+ 	/* The kernfs node has been deactivated */
+ 	if (!__kernfs_active(kn))
 --- a/fs/kernfs/inode.c~kernfs-path-lookup-scalability-improvements
 +++ a/fs/kernfs/inode.c
-@@ -93,6 +93,32 @@ static struct kernfs_iattrs *kernfs_iatt
+@@ -93,19 +93,25 @@ static struct kernfs_iattrs *kernfs_iatt
  	return __kernfs_iattrs(kn, false);
  }
  
-+/*
-+ * A change to the mode or the owner of a visible node, and of the inode it
-+ * is being made through, goes inside a write section of root->iattr_seq.
-+ * kernfs_iattr_rwsem serializes the writers.
-+ *
-+ * These are the raw seqcount operations because the section can be
-+ * preempted and can sleep.  That is fine: a reader never waits for it, see
-+ * kernfs_permission_lockless().
-+ */
-+static void kernfs_iattr_seq_begin(struct kernfs_root *root)
-+{
-+	lockdep_assert_held_write(&root->kernfs_iattr_rwsem);
-+	raw_write_seqcount_begin(&root->iattr_seq);
-+}
-+
-+static void kernfs_iattr_seq_end(struct kernfs_root *root)
-+{
-+	raw_write_seqcount_end(&root->iattr_seq);
-+}
-+
-+/*
-+ * This is the only place where the mode and owner of a node change.  For a
-+ * node which is already visible the caller must hold kernfs_iattr_rwsem for
-+ * writing and be between kernfs_iattr_seq_begin() and kernfs_iattr_seq_end().
-+ * kernfs_permission_lockless() depends upon all of that.
-+ */
- int __kernfs_setattr(struct kernfs_node *kn, const struct iattr *iattr)
+-int __kernfs_setattr(struct kernfs_node *kn, const struct iattr *iattr)
++static void kernfs_set_mode_owner(struct kernfs_node *kn,
++				  struct kernfs_iattrs *attrs,
++				  const struct iattr *iattr)
  {
- 	struct kernfs_iattrs *attrs;
-@@ -134,7 +160,9 @@ int kernfs_setattr(struct kernfs_node *k
+-	struct kernfs_iattrs *attrs;
+ 	unsigned int ia_valid = iattr->ia_valid;
+ 
+-	attrs = kernfs_iattrs(kn);
+-	if (!attrs)
+-		return -ENOMEM;
+-
+ 	if (ia_valid & ATTR_UID)
+ 		attrs->ia_uid = iattr->ia_uid;
+ 	if (ia_valid & ATTR_GID)
+ 		attrs->ia_gid = iattr->ia_gid;
++	if (ia_valid & ATTR_MODE)
++		kn->mode = iattr->ia_mode;
++}
++
++static void kernfs_set_times(struct kernfs_iattrs *attrs,
++			     const struct iattr *iattr)
++{
++	unsigned int ia_valid = iattr->ia_valid;
++
+ 	if (ia_valid & (ATTR_ATIME | ATTR_MTIME | ATTR_CTIME)) {
+ 		write_seqlock(&attrs->ia_time_lock);
+ 		if (ia_valid & ATTR_ATIME)
+@@ -116,8 +122,52 @@ int __kernfs_setattr(struct kernfs_node
+ 			attrs->ia_ctime = iattr->ia_ctime;
+ 		write_sequnlock(&attrs->ia_time_lock);
+ 	}
+-	if (ia_valid & ATTR_MODE)
+-		kn->mode = iattr->ia_mode;
++}
++
++/* For a node which is not visible yet.  Nobody can be reading it. */
++int __kernfs_setattr(struct kernfs_node *kn, const struct iattr *iattr)
++{
++	struct kernfs_iattrs *attrs;
++
++	attrs = kernfs_iattrs(kn);
++	if (!attrs)
++		return -ENOMEM;
++
++	kernfs_set_mode_owner(kn, attrs, iattr);
++	kernfs_set_times(attrs, iattr);
++	return 0;
++}
++
++/*
++ * For a visible node.  This is the only place where the mode and owner of
++ * one change.  They change inside a write section of root->iattr_seq, so
++ * that kernfs_read_mode_owner() sees all three as they were before the
++ * change or as they are after it.  kernfs_iattr_rwsem serializes the
++ * writers.
++ *
++ * Preemption is off in the write section so that a reader, which may be in
++ * RCU walk, never has long to wait.  That is why the iattrs are allocated
++ * before it and the times, which take a lock, are set after it.
++ */
++static int kernfs_setattr_locked(struct kernfs_node *kn,
++				 const struct iattr *iattr)
++{
++	struct kernfs_root *root = kernfs_root(kn);
++	struct kernfs_iattrs *attrs;
++
++	lockdep_assert_held_write(&root->kernfs_iattr_rwsem);
++
++	attrs = kernfs_iattrs(kn);
++	if (!attrs)
++		return -ENOMEM;
++
++	preempt_disable();
++	write_seqcount_begin(&root->iattr_seq);
++	kernfs_set_mode_owner(kn, attrs, iattr);
++	write_seqcount_end(&root->iattr_seq);
++	preempt_enable();
++
++	kernfs_set_times(attrs, iattr);
+ 	return 0;
+ }
+ 
+@@ -134,7 +184,7 @@ int kernfs_setattr(struct kernfs_node *k
  	struct kernfs_root *root = kernfs_root(kn);
  
  	down_write(&root->kernfs_iattr_rwsem);
-+	kernfs_iattr_seq_begin(root);
- 	ret = __kernfs_setattr(kn, iattr);
-+	kernfs_iattr_seq_end(root);
+-	ret = __kernfs_setattr(kn, iattr);
++	ret = kernfs_setattr_locked(kn, iattr);
  	up_write(&root->kernfs_iattr_rwsem);
  	return ret;
  }
-@@ -156,12 +184,12 @@ int kernfs_iop_setattr(const struct mnt_
+@@ -156,7 +206,7 @@ int kernfs_iop_setattr(const struct mnt_
  	if (error)
  		goto out;
  
-+	kernfs_iattr_seq_begin(root);
- 	error = __kernfs_setattr(kn, iattr);
--	if (error)
--		goto out;
--
- 	/* this ignores size changes */
--	setattr_copy(&nop_mnt_idmap, inode, iattr);
-+	if (!error)
-+		setattr_copy(&nop_mnt_idmap, inode, iattr);
-+	kernfs_iattr_seq_end(root);
+-	error = __kernfs_setattr(kn, iattr);
++	error = kernfs_setattr_locked(kn, iattr);
+ 	if (error)
+ 		goto out;
  
- out:
- 	up_write(&root->kernfs_iattr_rwsem);
-@@ -230,6 +258,12 @@ static bool kernfs_dir_nlink(struct kern
+@@ -230,6 +280,11 @@ static bool kernfs_dir_nlink(struct kern
  	return true;
  }
  
 +/*
-+ * Apart from setattr this is the only writer of the mode and owner of a
-+ * visible inode.  It must copy them from @kn and nowhere else, with
-+ * kernfs_iattr_rwsem held so that @kn's cannot change meanwhile.
-+ * kernfs_permission_lockless() depends upon that.
++ * Bring the inode's copies of the mode and owner up to date.  Other parts
++ * of the VFS read them.  kernfs_iop_permission() does not: it decides from
++ * the node.
 + */
  static void kernfs_refresh_inode(struct kernfs_node *kn, struct inode *inode)
  {
  	struct kernfs_iattrs *attrs;
-@@ -359,18 +393,85 @@ void kernfs_evict_inode(struct inode *in
+@@ -244,6 +299,50 @@ static void kernfs_refresh_inode(struct
+ 		set_inode_attr(inode, attrs);
+ }
+ 
++/**
++ * kernfs_read_mode_owner - read the mode and owner of a node without a lock
++ * @root: kernfs_root which @kn belongs to
++ * @kn: node to read
++ * @mode: where to return the mode
++ * @uid: where to return the owner
++ * @gid: where to return the owning group
++ *
++ * The three are returned as they were at one moment: never some from
++ * before a chmod() or chown() and the rest from after it.
++ *
++ * This takes no lock and does not sleep, so it can be used in RCU walk.
++ * @kn, its iattrs and @root are all freed by RCU.
++ */
++static void kernfs_read_mode_owner(struct kernfs_root *root,
++				   struct kernfs_node *kn, umode_t *mode,
++				   kuid_t *uid, kgid_t *gid)
++{
++	struct kernfs_iattrs *attrs;
++	unsigned int seq;
++
++	do {
++		seq = read_seqcount_begin(&root->iattr_seq);
++		*mode = kn->mode;
++		/* A node without iattrs is owned by root. */
++		*uid = GLOBAL_ROOT_UID;
++		*gid = GLOBAL_ROOT_GID;
++		attrs = READ_ONCE(kn->iattr);
++		if (attrs) {
++			*uid = attrs->ia_uid;
++			*gid = attrs->ia_gid;
++		}
++	} while (read_seqcount_retry(&root->iattr_seq, seq));
++}
++
++/* Are the inode's copies of the mode and owner the ones passed in? */
++static bool kernfs_inode_current(struct inode *inode, umode_t mode,
++				 kuid_t uid, kgid_t gid)
++{
++	return READ_ONCE(inode->i_mode) == mode &&
++	       READ_ONCE(inode->i_uid.val) == __kuid_val(uid) &&
++	       READ_ONCE(inode->i_gid.val) == __kgid_val(gid);
++}
++
+ int kernfs_iop_getattr(const struct mnt_idmap *idmap,
+ 		       const struct path *path, struct kstat *stat,
+ 		       u32 request_mask, unsigned int query_flags)
+@@ -359,25 +458,38 @@ void kernfs_evict_inode(struct inode *in
  	kernfs_put(kn);
  }
  
--int kernfs_iop_permission(const struct mnt_idmap *idmap,
--			  struct inode *inode, int mask)
-+/**
-+ * kernfs_permission_lockless - check permission without kernfs_iattr_rwsem
-+ * @root: kernfs_root which @kn belongs to
-+ * @kn: kernfs_node which @inode was instantiated from
-+ * @inode: inode to check
-+ * @mask: MAY_* mask, as for generic_permission()
++/*
++ * The mode and owner are read from the node, as a set, and the decision is
++ * made from those values.  No kernfs lock is taken and this works in RCU
++ * walk.
 + *
-+ * generic_permission() looks at the mode and the owner in @inode, which
-+ * are copies of those in @kn.  If the copies are current then there is
-+ * nothing to refresh, and so no need for the lock.  The read section of
-+ * root->iattr_seq makes sure that neither @kn nor @inode was part way
-+ * through chmod() or chown() while they were compared and checked.  The
-+ * only other stores to those fields of @inode are made by
-+ * kernfs_refresh_inode(), which copies them from @kn while holding
-+ * kernfs_iattr_rwsem for read, and that can only store the values which
-+ * were compared here.
-+ *
-+ * This sleeps nowhere and stores nothing, so it is safe in RCU walk: @kn,
-+ * its attrs and @root are all freed by RCU.
-+ *
-+ * Return: the result of generic_permission(), or -ECHILD if the caller
-+ * has to refresh @inode under kernfs_iattr_rwsem and check again.
++ * The inode's copies are not used for the decision, but the rest of the
++ * VFS reads them, so they are still brought up to date here if they are
++ * stale.  That needs kernfs_iattr_rwsem, so leave RCU walk for it.  They
++ * are only stale after a setattr which was not made through this inode.
 + */
-+static int kernfs_permission_lockless(struct kernfs_root *root,
-+				      struct kernfs_node *kn,
-+				      struct inode *inode, int mask)
+ int kernfs_iop_permission(const struct mnt_idmap *idmap,
+ 			  struct inode *inode, int mask)
  {
 -	struct kernfs_node *kn;
 -	struct kernfs_root *root;
-+	struct kernfs_iattrs *attrs;
-+	kuid_t uid = GLOBAL_ROOT_UID;
-+	kgid_t gid = GLOBAL_ROOT_GID;
-+	unsigned int seq;
- 	int ret;
- 
+-	int ret;
+-
 -	if (mask & MAY_NOT_BLOCK)
-+	/* Don't wait for a writer: it can sleep, and it holds the lock. */
-+	seq = raw_read_seqcount(&root->iattr_seq);
-+	if (seq & 1)
- 		return -ECHILD;
- 
+-		return -ECHILD;
+-
 -	kn = inode->i_private;
 -	root = kernfs_root(kn);
-+	/* A node without attrs is owned by root, and so is its inode. */
-+	attrs = READ_ONCE(kn->iattr);
-+	if (attrs) {
-+		uid = KUIDT_INIT(READ_ONCE(attrs->ia_uid.val));
-+		gid = KGIDT_INIT(READ_ONCE(attrs->ia_gid.val));
-+	}
-+
-+	if (READ_ONCE(inode->i_mode) != READ_ONCE(kn->mode) ||
-+	    READ_ONCE(inode->i_uid.val) != __kuid_val(uid) ||
-+	    READ_ONCE(inode->i_gid.val) != __kgid_val(gid))
-+		return -ECHILD;
-+
-+	ret = generic_permission(&nop_mnt_idmap, inode, mask);
-+	if (read_seqcount_retry(&root->iattr_seq, seq))
-+		return -ECHILD;
-+
-+	return ret;
-+}
-+
-+/*
-+ * generic_permission() looks only at the mode and owner in @inode, which
-+ * are copies of those in its kernfs_node.  Try the check without
-+ * kernfs_iattr_rwsem first.  That is safe because:
-+ *
-+ * - The copies are compared with the node's.  If they differ, fall back:
-+ *   take the lock and refresh the inode, leaving RCU walk first.
-+ * - A chmod() or chown() cannot be caught half done.  Setattr is a write
-+ *   section of root->iattr_seq, the check is a read section, and a check
-+ *   which overlaps a write section falls back too.
-+ * - The node, its attrs and the root are freed by RCU.
-+ */
-+int kernfs_iop_permission(const struct mnt_idmap *idmap,
-+			  struct inode *inode, int mask)
-+{
+-
+-	down_read(&root->kernfs_iattr_rwsem);
+-	kernfs_refresh_inode(kn, inode);
+-	ret = generic_permission(&nop_mnt_idmap, inode, mask);
+-	up_read(&root->kernfs_iattr_rwsem);
 +	struct kernfs_node *kn = inode->i_private;
 +	struct kernfs_root *root = kernfs_root(kn);
-+	int ret;
++	umode_t mode;
++	kuid_t uid;
++	kgid_t gid;
 +
-+	ret = kernfs_permission_lockless(root, kn, inode, mask);
-+	if (ret != -ECHILD || (mask & MAY_NOT_BLOCK))
-+		return ret;
++	kernfs_read_mode_owner(root, kn, &mode, &uid, &gid);
++
++	if (unlikely(!kernfs_inode_current(inode, mode, uid, gid))) {
++		if (mask & MAY_NOT_BLOCK)
++			return -ECHILD;
++
++		down_read(&root->kernfs_iattr_rwsem);
++		kernfs_refresh_inode(kn, inode);
++		up_read(&root->kernfs_iattr_rwsem);
++	}
  
- 	down_read(&root->kernfs_iattr_rwsem);
- 	kernfs_refresh_inode(kn, inode);
+-	return ret;
++	return generic_mode_permission(&nop_mnt_idmap, inode->i_sb->s_user_ns,
++				       mode, uid, gid, mask);
+ }
+ 
+ int kernfs_xattr_get(struct kernfs_node *kn, const char *name,
 --- a/fs/kernfs/kernfs-internal.h~kernfs-path-lookup-scalability-improvements
 +++ a/fs/kernfs/kernfs-internal.h
 @@ -57,6 +57,16 @@ struct kernfs_root {
@@ -671,9 +681,9 @@ Link: https://lore.kernel.org/20260913021453.21507-1-shakeel.butt@linux.dev [11]
  	struct simple_xattr_cache xa_cache;
 +
 +	/*
-+	 * Odd while the mode or owner of a node and of its inode are being
-+	 * changed.  Written under kernfs_iattr_rwsem, by setattr only.  It
-+	 * lets kernfs_iop_permission() check them without that lock.
++	 * Guards the mode and owner of every node, so that they can be read
++	 * as a set without kernfs_iattr_rwsem.  Written under that rwsem, by
++	 * setattr only.
 +	 *
 +	 * Every path walk reads this and the locks above are written all the
 +	 * time, so it has a cacheline to itself.  Keep it last.
@@ -708,18 +718,4 @@ Link: https://lore.kernel.org/20260913021453.21507-1-shakeel.butt@linux.dev [11]
  }
  
  static void __init kernfs_mutex_init(void)
---- a/fs/namei.c~kernfs-path-lookup-scalability-improvements
-+++ a/fs/namei.c
-@@ -512,6 +512,11 @@ static int acl_permission_check(const st
-  * request cannot be satisfied (eg. requires blocking or too much complexity).
-  * It would then be called again in ref-walk mode.
-  *
-+ * On a filesystem without POSIX ACLs this looks at no field of @inode which
-+ * can change other than i_mode, i_uid and i_gid.  kernfs depends upon that:
-+ * kernfs_permission_lockless() validates those three fields and then calls
-+ * this without holding the lock which protects them.
-+ *
-  * If the inode has been found through an idmapped mount the idmap of
-  * the vfsmount must be passed through @idmap. This function will then take
-  * care to map the inode according to @idmap before checking permissions.
 _
