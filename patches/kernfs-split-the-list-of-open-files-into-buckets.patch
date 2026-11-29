@@ -1,26 +1,41 @@
 From: Andrew Morton <akpm@linux-foundation.org>
 Subject: kernfs: split the list of open files into buckets
-Date: Sat, 28 Nov 2026 23:10:00 -0800
+Date: Sat, 28 Nov 2026 23:50:00 -0800
 
-PROTOTYPE, for testing.  Compile-tested only.
+PROTOTYPE, for testing.  Compile-tested only.  Second version.
 
 With the open file mutex gone from open and close, 64 processes opening
 and closing one cgroup file are limited by the kernfs_open_node's
 spinlock: queued_spin_lock_slowpath() is 94% of the profile, and the gain
-over the mutex is 8%.
+over the mutex is 8%.  At 8 processes the spinlock is 15% slower than the
+mutex was.
 
-Split the list into up to 16 buckets, each with its own lock, in its own
-cacheline.  A file's bucket comes from a hash of its address.  The
-counters become atomic.  A drain sets ->draining and then takes every
-bucket lock once, after which the lists are stable.
+List the files in buckets, each with its own lock in its own cacheline.
 
-Nodes whose files are not listed (no ->release(), no ->mmap()) have no
-buckets.
+A kernfs_open_node starts with one bucket, inside it.  When that bucket's
+lock has not been got at the first try 32 times, it is replaced with an
+array of up to 16, and from then on a file goes to the bucket of the CPU
+which opens it.  The array stays until the kernfs_open_node is freed.
 
-The cost is memory.  With 16 buckets a listed node's kernfs_open_node goes
-from under 100 bytes to 1088, which is a 2k slab object, for as long as
-the node has an open file.  KERNFS_OPEN_BUCKETS_MAX is the knob.  This
-version is for finding out how much there is to gain.
+So a node which is opened by one process at a time, or held open by a few,
+keeps one bucket: 192 bytes where it was about 80.  A node which many
+CPUs open at once pays another 1024 bytes while it is open.
+
+The first version always allocated 16 buckets.  That made one process
+opening and closing a cgroup file 31% slower, because that process
+allocates, clears and frees the kernfs_open_node on every open and close.
+
+Also:
+- The counters are atomic.
+- The fields which every open and close write (the reference count and
+  the counters) have a cacheline of their own, so that the bucket lock is
+  not held across a miss on the fields which are only read.
+- struct kernfs_open_file gets a byte for its bucket number.
+- kernfs_fop_mmap() takes no lock again: nothing else can be writing that
+  file's bits while it runs.
+
+A drain or a grow sets ->frozen, then takes every bucket lock once, after
+which the lists are stable.  Both hold the open file mutex throughout.
 
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
 Cc: Greg Kroah-Hartman <gregkh@linuxfoundation.org>
@@ -30,8 +45,9 @@ Cc: Shakeel Butt <shakeel.butt@linux.dev>
 Cc: Ian Kent <raven@themaw.net>
 Cc: Imran Khan <imran.f.khan@oracle.com>
 
- fs/kernfs/file.c |  204 ++++++++++++++++++++++++++++-----------------
- 1 file changed, 129 insertions(+), 75 deletions(-)
+ fs/kernfs/file.c       |  321 +++++++++++++++++++++++++++++----------
+ include/linux/kernfs.h |    1 
+ 2 files changed, 240 insertions(+), 82 deletions(-)
 
 --- a/fs/kernfs/file.c~kernfs-split-the-list-of-open-files-into-buckets
 +++ a/fs/kernfs/file.c
@@ -44,7 +60,7 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
  #include <linux/uio.h>
  
  #include "kernfs-internal.h"
-@@ -25,31 +27,42 @@
+@@ -25,31 +27,53 @@
   * file of the node.  When @ref reaches zero it never rises again, and the
   * node's ->attr.open is cleared or replaced under the open file mutex.
   *
@@ -57,151 +73,247 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
 - * at a time: ->release() is never called under it.
 + * Only the files which kernfs_drain_open_files() may have to act on are
 + * listed: those of nodes with ->release() or ->mmap().  Other files are
-+ * opened and closed with no lock.
++ * opened and closed with no lock, and their kernfs_open_node is allocated
++ * without @bucket0.
 + *
-+ * The list is split into buckets, each with its own lock, so that many
-+ * CPUs opening and closing one node's files do not share a lock.  A file's
-+ * bucket comes from a hash of its address.  A bucket's lock protects its
-+ * list and the mmapped and released bits of the files on it.  It is held
-+ * for a few instructions at a time: ->release() is never called under it.
-+ * Nodes whose files are not listed have no buckets.
++ * The files are listed in buckets, each with its own lock.  A bucket's
++ * lock protects its list and the released bit of the files on it.  It is
++ * held for a few instructions at a time: ->release() is never called under
++ * it.  There is one bucket, @bucket0, until its lock is seen to be
++ * contended.  Then kernfs_grow_open_buckets() replaces it with an array of
++ * them, and new files go to the bucket of the CPU which opens them.  The
++ * array is not shrunk; it is freed with the kernfs_open_node.
   *
   * @nr_to_release counts the listed files whose ->release() has not
 - * returned.  It is raised under @lock and lowered without it.
 + * returned.
++ *
++ * While @frozen is set, a drain or a grow is using the listed files
++ * without the bucket locks.  No file is added to or taken off a list until
++ * it has finished.
   *
-  * While @draining is set, kernfs_drain_open_files() is using the listed
+- * While @draining is set, kernfs_drain_open_files() is using the listed
 - * files without @lock.  A file is not taken off the list, so cannot be
 - * freed, until the drain has finished.
-+ * files without the bucket locks.  A file is not taken off its list, so
-+ * cannot be freed, until the drain has finished.
++ * The fields which every open and close write have a cacheline of their
++ * own, so that reading @frozen and @buckets under a bucket lock does not
++ * miss.
   */
 +struct kernfs_open_bucket {
 +	spinlock_t		lock;
 +	struct list_head	files; /* goes through kernfs_open_file.list */
 +} ____cacheline_aligned_in_smp;
 +
-+/* At most this many buckets, and no more than there are CPUs. */
-+#define KERNFS_OPEN_BUCKETS_MAX	16
++/* Grow to at most this many buckets, and no more than there are CPUs. */
++#define KERNFS_OPEN_BUCKETS_MAX		16
++/* Grow after this many failures to get @bucket0's lock at the first try. */
++#define KERNFS_OPEN_GROW_AFTER		32
 +
  struct kernfs_open_node {
  	struct rcu_head		rcu_head;
- 	refcount_t		ref;
+-	refcount_t		ref;
  	atomic_t		event;
  	wait_queue_head_t	poll;
 -	spinlock_t		lock;
 -	struct list_head	files; /* goes through kernfs_open_file.list */
 -	unsigned int		nr_mmapped;
++	struct kernfs_open_bucket *buckets;	/* NULL if files are not listed */
++	unsigned int		contended;
++	bool			frozen;
++
++	refcount_t		ref ____cacheline_aligned_in_smp;
 +	atomic_t		nr_mmapped;
  	atomic_t		nr_to_release;
- 	bool			draining;
-+	unsigned int		nr_buckets;	/* a power of two, or 0 */
-+	struct kernfs_open_bucket buckets[] __counted_by(nr_buckets);
+-	bool			draining;
++
++	struct kernfs_open_bucket bucket0;
  };
  
  /*
-@@ -91,6 +104,14 @@ static struct kernfs_open_node *of_on(st
- 	return rcu_dereference_protected(of->kn->attr.open, true);
- }
+@@ -523,13 +547,8 @@ static int kernfs_fop_mmap(struct file *
  
-+/* The bucket of a listed file. */
-+static struct kernfs_open_bucket *
-+kernfs_open_bucket(struct kernfs_open_node *on, struct kernfs_open_file *of)
-+{
-+	return &on->buckets[hash_ptr(of, ilog2(KERNFS_OPEN_BUCKETS_MAX)) &
-+			    (on->nr_buckets - 1)];
-+}
-+
- /* Get active reference to kernfs node for an open file */
- static struct kernfs_open_file *kernfs_get_active_of(struct kernfs_open_file *of)
- {
-@@ -524,12 +545,13 @@ static int kernfs_fop_mmap(struct file *
  	rc = 0;
  	if (!of->mmapped) {
- 		struct kernfs_open_node *on = of_on(of);
-+		struct kernfs_open_bucket *b = kernfs_open_bucket(on, of);
- 
+-		struct kernfs_open_node *on = of_on(of);
+-
 -		/* The active reference keeps a drain away. */
 -		spin_lock(&on->lock);
-+		/* The lock is for the bit, which shares a word with ->released. */
-+		spin_lock(&b->lock);
  		of->mmapped = true;
 -		on->nr_mmapped++;
 -		spin_unlock(&on->lock);
-+		spin_unlock(&b->lock);
-+		atomic_inc(&on->nr_mmapped);
++		atomic_inc(&of_on(of)->nr_mmapped);
  		of->vm_ops = vma->vm_ops;
  	}
  	vma->vm_ops = &kernfs_vm_ops;
-@@ -542,22 +564,26 @@ out_unlock:
+@@ -541,23 +560,117 @@ out_unlock:
+ 	return rc;
  }
  
++static unsigned int kernfs_open_buckets_max(void)
++{
++	return min(roundup_pow_of_two(nr_cpu_ids), KERNFS_OPEN_BUCKETS_MAX);
++}
++
++/* The number of buckets at @buckets. */
++static unsigned int kernfs_nr_open_buckets(struct kernfs_open_node *on,
++					   struct kernfs_open_bucket *buckets)
++{
++	return buckets == &on->bucket0 ? 1 : kernfs_open_buckets_max();
++}
++
  /*
 - * Take @on->lock once no drain is running.  A drain uses the listed files
 - * without the lock, and holds the open file mutex until it has finished.
-- */
++ * Replace @on's one bucket with an array of them.  The caller holds a
++ * reference on @on and no locks.
+  */
 -static void kernfs_lock_open_node(struct kernfs_node *kn,
 -				  struct kernfs_open_node *on)
 -	__acquires(&on->lock)
-+ * Lock @of's bucket once no drain is running.  A drain uses the listed
-+ * files without the bucket locks, and holds the open file mutex until it
-+ * has finished.
+-{
+-	spin_lock(&on->lock);
+-	while (unlikely(on->draining)) {
+-		struct mutex *mutex;
++static void kernfs_grow_open_buckets(struct kernfs_node *kn,
++				     struct kernfs_open_node *on)
++{
++	unsigned int nr = kernfs_open_buckets_max(), i;
++	struct kernfs_open_bucket *new;
++	struct kernfs_open_file *of, *tmp;
++	struct mutex *mutex;
+ 
+-		spin_unlock(&on->lock);
++	new = kzalloc_objs(*new, nr);
++	if (!new)
++		return;
++	for (i = 0; i < nr; i++) {
++		spin_lock_init(&new[i].lock);
++		INIT_LIST_HEAD(&new[i].files);
++	}
++
++	/* The mutex keeps drains and other grows away. */
++	mutex = kernfs_open_file_mutex_lock(kn);
++	if (on->buckets != &on->bucket0) {
++		mutex_unlock(mutex);
++		kfree(new);
++		return;
++	}
++
++	/*
++	 * Once the lock has been taken after ->frozen is set, the list does
++	 * not change: kernfs_lock_open_bucket() makes opens and closes wait
++	 * for the mutex.
++	 */
++	WRITE_ONCE(on->frozen, true);
++	spin_lock(&on->bucket0.lock);
++	spin_unlock(&on->bucket0.lock);
++
++	list_for_each_entry_safe(of, tmp, &on->bucket0.files, list) {
++		i = hash_ptr(of, ilog2(KERNFS_OPEN_BUCKETS_MAX)) & (nr - 1);
++		WRITE_ONCE(of->bucket, i);
++		list_move_tail(&of->list, &new[i].files);
++	}
++
++	/* Pairs with the READ_ONCE() in kernfs_lock_open_bucket(). */
++	smp_store_release(&on->buckets, new);
++	WRITE_ONCE(on->frozen, false);
++	mutex_unlock(mutex);
++}
++
++/*
++ * Lock @of's bucket, once no drain or grow is running: those use the listed
++ * files without the bucket locks, and hold the open file mutex until they
++ * have finished.  With @add, choose the bucket first.
++ *
++ * Sets *@grow if @on should be given more buckets.  The caller does that
++ * after it has dropped the lock.
 + */
 +static struct kernfs_open_bucket *
 +kernfs_lock_open_bucket(struct kernfs_node *kn, struct kernfs_open_node *on,
-+			struct kernfs_open_file *of)
- {
--	spin_lock(&on->lock);
--	while (unlikely(on->draining)) {
-+	struct kernfs_open_bucket *b = kernfs_open_bucket(on, of);
++			struct kernfs_open_file *of, bool add, bool *grow)
++{
++	struct kernfs_open_bucket *buckets, *b;
++	bool contended = false;
++	struct mutex *mutex;
 +
-+	spin_lock(&b->lock);
-+	while (unlikely(READ_ONCE(on->draining))) {
- 		struct mutex *mutex;
- 
--		spin_unlock(&on->lock);
++	for (;;) {
++		buckets = smp_load_acquire(&on->buckets);
++		if (buckets == &on->bucket0) {
++			/* @of->bucket may already be for the new array. */
++			b = buckets;
++		} else {
++			if (add)
++				of->bucket = raw_smp_processor_id() &
++					     (kernfs_open_buckets_max() - 1);
++			b = &buckets[READ_ONCE(of->bucket)];
++		}
++
++		if (!spin_trylock(&b->lock)) {
++			contended = true;
++			spin_lock(&b->lock);
++		}
++		if (likely(!READ_ONCE(on->frozen) &&
++			   READ_ONCE(on->buckets) == buckets))
++			break;
++
 +		spin_unlock(&b->lock);
  		mutex = kernfs_open_file_mutex_lock(kn);
  		mutex_unlock(mutex);
 -		spin_lock(&on->lock);
-+		spin_lock(&b->lock);
  	}
++
++	if (add && b == &on->bucket0)
++		of->bucket = 0;
++
++	/* ->contended is only a hint, so a lost update does not matter. */
++	*grow = false;
++	if (contended && b == &on->bucket0 && kernfs_open_buckets_max() > 1 &&
++	    data_race(on->contended++) >= KERNFS_OPEN_GROW_AFTER)
++		*grow = true;
 +	return b;
  }
  
  /* Does a file of @kn have to be on the kernfs_open_node's list? */
-@@ -566,6 +592,30 @@ static bool kernfs_of_listed(struct kern
+@@ -566,6 +679,38 @@ static bool kernfs_of_listed(struct kern
  	return kn->flags & (KERNFS_HAS_RELEASE | KERNFS_HAS_MMAP);
  }
  
 +static struct kernfs_open_node *kernfs_alloc_open_node(struct kernfs_node *kn)
 +{
-+	unsigned int nr = 0, i;
++	bool listed = kernfs_of_listed(kn);
 +	struct kernfs_open_node *on;
 +
-+	if (kernfs_of_listed(kn))
-+		nr = min(roundup_pow_of_two(nr_cpu_ids),
-+			 KERNFS_OPEN_BUCKETS_MAX);
-+
-+	on = kzalloc_flex(*on, buckets, nr);
++	/* Without @bucket0 if it will not be used. */
++	on = kzalloc(listed ? sizeof(*on) :
++		     offsetof(struct kernfs_open_node, bucket0), GFP_KERNEL);
 +	if (!on)
 +		return NULL;
 +
-+	on->nr_buckets = nr;
 +	refcount_set(&on->ref, 1);
 +	atomic_set(&on->event, 1);
 +	init_waitqueue_head(&on->poll);
-+	for (i = 0; i < nr; i++) {
-+		spin_lock_init(&on->buckets[i].lock);
-+		INIT_LIST_HEAD(&on->buckets[i].files);
++	if (listed) {
++		spin_lock_init(&on->bucket0.lock);
++		INIT_LIST_HEAD(&on->bucket0.files);
++		on->buckets = &on->bucket0;
 +	}
 +	return on;
++}
++
++static void kernfs_free_open_node_rcu(struct rcu_head *rcu)
++{
++	struct kernfs_open_node *on =
++		container_of(rcu, struct kernfs_open_node, rcu_head);
++
++	if (on->buckets != &on->bucket0)
++		kfree(on->buckets);
++	kfree(on);
 +}
 +
  /**
   *	kernfs_get_open_node - get or create kernfs_open_node
   *	@kn: target kernfs_node
-@@ -607,7 +657,7 @@ static int kernfs_get_open_node(struct k
+@@ -607,7 +752,7 @@ static int kernfs_get_open_node(struct k
  	 * hashing to it.
  	 */
  	if (!rcu_access_pointer(kn->attr.open))
@@ -210,7 +322,7 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
  
  	mutex = kernfs_open_file_mutex_lock(kn);
  	on = kernfs_deref_open_node_locked(kn);
-@@ -625,17 +675,12 @@ static int kernfs_get_open_node(struct k
+@@ -625,17 +770,12 @@ static int kernfs_get_open_node(struct k
  		new_on = NULL;
  		if (!on) {
  			/* the peek raced; rare, so allocate here */
@@ -229,39 +341,53 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
  		rcu_assign_pointer(kn->attr.open, on);
  	}
  
-@@ -648,11 +693,13 @@ got_on:
+@@ -648,11 +788,17 @@ got_on:
  		 * A drain starts with no active references on @kn, but @kn
  		 * can be reactivated while it runs.
  		 */
 -		kernfs_lock_open_node(kn, on);
 -		list_add_tail(&of->list, &on->files);
 +		struct kernfs_open_bucket *b;
++		bool grow;
 +
-+		b = kernfs_lock_open_bucket(kn, on, of);
++		b = kernfs_lock_open_bucket(kn, on, of, true, &grow);
 +		list_add_tail(&of->list, &b->files);
  		if (kn->flags & KERNFS_HAS_RELEASE)
  			atomic_inc(&on->nr_to_release);
 -		spin_unlock(&on->lock);
 +		spin_unlock(&b->lock);
++
++		if (unlikely(grow))
++			kernfs_grow_open_buckets(kn, on);
  	}
  	return 0;
  }
-@@ -705,12 +752,13 @@ static void kernfs_unlink_open_file(stru
+@@ -676,7 +822,7 @@ static void kernfs_put_open_node(struct
+ 	if (rcu_access_pointer(kn->attr.open) == on)
+ 		rcu_assign_pointer(kn->attr.open, NULL);
+ 	mutex_unlock(mutex);
+-	kfree_rcu(on, rcu_head);
++	call_rcu(&on->rcu_head, kernfs_free_open_node_rcu);
+ }
+ 
+ /* ->release() of one file has returned. */
+@@ -705,12 +851,14 @@ static void kernfs_unlink_open_file(stru
  				    bool open_failed)
  {
  	struct kernfs_open_node *on = of_on(of);
 +	struct kernfs_open_bucket *b;
  	bool release = false;
++	bool grow;
  
  	if (list_empty(&of->list))
  		goto put;
  
 -	kernfs_lock_open_node(kn, on);
-+	b = kernfs_lock_open_bucket(kn, on, of);
++	b = kernfs_lock_open_bucket(kn, on, of, false, &grow);
  
  	if (kn->flags & KERNFS_HAS_RELEASE) {
  		WARN_ON_ONCE(open_failed && of->released);
-@@ -721,10 +769,10 @@ static void kernfs_unlink_open_file(stru
+@@ -721,10 +869,13 @@ static void kernfs_unlink_open_file(stru
  		}
  	}
  	if (of->mmapped)
@@ -271,10 +397,13 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
  
 -	spin_unlock(&on->lock);
 +	spin_unlock(&b->lock);
++
++	if (unlikely(grow))
++		kernfs_grow_open_buckets(kn, on);
  
  	if (release) {
  		/*
-@@ -904,7 +952,7 @@ bool kernfs_should_drain_open_files(stru
+@@ -904,7 +1055,7 @@ bool kernfs_should_drain_open_files(stru
  
  	rcu_read_lock();
  	on = rcu_dereference(kn->attr.open);
@@ -283,15 +412,15 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
  		     atomic_read(&on->nr_to_release));
  	rcu_read_unlock();
  
-@@ -921,6 +969,7 @@ void kernfs_drain_open_files(struct kern
+@@ -921,6 +1072,7 @@ void kernfs_drain_open_files(struct kern
  	struct kernfs_open_node *on;
  	struct kernfs_open_file *of;
  	struct mutex *mutex;
-+	unsigned int i;
++	unsigned int nr, i;
  
  	mutex = kernfs_open_file_mutex_lock(kn);
  	on = kernfs_deref_open_node_locked(kn);
-@@ -930,37 +979,44 @@ void kernfs_drain_open_files(struct kern
+@@ -930,37 +1082,44 @@ void kernfs_drain_open_files(struct kern
  	}
  
  	/*
@@ -321,43 +450,43 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
 -			release = true;
 -		}
 -		spin_unlock(&on->lock);
-+	 * Once every bucket lock has been taken after ->draining is set, the
-+	 * lists do not change until it is cleared:
-+	 * kernfs_lock_open_bucket() makes opens and closes wait for the
-+	 * mutex.  So the lists can be walked, and their files used, without
-+	 * the bucket locks.
++	 * The mutex keeps a grow away, so ->buckets is stable.  Once every
++	 * bucket lock has been taken after ->frozen is set, the lists do not
++	 * change until it is cleared: kernfs_lock_open_bucket() makes opens
++	 * and closes wait for the mutex.  So the lists can be walked, and
++	 * their files used, without the bucket locks.
 +	 */
-+	WRITE_ONCE(on->draining, true);
-+	for (i = 0; i < on->nr_buckets; i++) {
++	nr = on->buckets ? kernfs_nr_open_buckets(on, on->buckets) : 0;
++	WRITE_ONCE(on->frozen, true);
++	for (i = 0; i < nr; i++) {
 +		spin_lock(&on->buckets[i].lock);
 +		spin_unlock(&on->buckets[i].lock);
 +	}
-+
-+	for (i = 0; i < on->nr_buckets; i++) {
+ 
+-		if (release) {
+-			/* Don't use kernfs_ops(): @kn is deactivated. */
+-			kn->attr.ops->release(of);
+-			kernfs_released_one(on);
++	for (i = 0; i < nr; i++) {
 +		struct kernfs_open_bucket *b = &on->buckets[i];
 +
 +		list_for_each_entry(of, &b->files, list) {
 +			struct inode *inode = file_inode(of->file);
 +			bool release = false;
 +
-+			if (of->mmapped)
-+				unmap_mapping_range(inode->i_mapping, 0, 0, 1);
-+
-+			spin_lock(&b->lock);
 +			if (of->mmapped) {
++				unmap_mapping_range(inode->i_mapping, 0, 0, 1);
 +				of->mmapped = false;
 +				atomic_dec(&on->nr_mmapped);
 +			}
++
++			spin_lock(&b->lock);
 +			if ((kn->flags & KERNFS_HAS_RELEASE) && !of->released) {
 +				of->released = true;
 +				release = true;
 +			}
 +			spin_unlock(&b->lock);
- 
--		if (release) {
--			/* Don't use kernfs_ops(): @kn is deactivated. */
--			kn->attr.ops->release(of);
--			kernfs_released_one(on);
++
 +			if (release) {
 +				/* Don't use kernfs_ops(): @kn is deactivated. */
 +				kn->attr.ops->release(of);
@@ -366,7 +495,7 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
  		}
  	}
  
-@@ -970,10 +1026,8 @@ void kernfs_drain_open_files(struct kern
+@@ -970,10 +1129,8 @@ void kernfs_drain_open_files(struct kern
  	 */
  	wait_var_event(&on->nr_to_release, !atomic_read(&on->nr_to_release));
  
@@ -375,8 +504,18 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
 -	on->draining = false;
 -	spin_unlock(&on->lock);
 +	WARN_ON_ONCE(atomic_read(&on->nr_mmapped));
-+	WRITE_ONCE(on->draining, false);
++	WRITE_ONCE(on->frozen, false);
  
  	mutex_unlock(mutex);
  	kernfs_put_open_node(kn, on);
+--- a/include/linux/kernfs.h~kernfs-split-the-list-of-open-files-into-buckets
++++ a/include/linux/kernfs.h
+@@ -274,6 +274,7 @@ struct kernfs_open_file {
+ 	size_t			atomic_write_len;
+ 	bool			mmapped:1;
+ 	bool			released:1;
++	u8			bucket;	/* which list of the kernfs_open_node */
+ 	const struct vm_operations_struct *vm_ops;
+ };
+ 
 _

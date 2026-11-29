@@ -1,26 +1,41 @@
 From: Andrew Morton <akpm@linux-foundation.org>
 Subject: kernfs: split the list of open files into buckets
-Date: Sat, 28 Nov 2026 23:10:00 -0800
+Date: Sat, 28 Nov 2026 23:50:00 -0800
 
-PROTOTYPE, for testing.  Compile-tested only.
+PROTOTYPE, for testing.  Compile-tested only.  Second version.
 
 With the open file mutex gone from open and close, 64 processes opening
 and closing one cgroup file are limited by the kernfs_open_node's
 spinlock: queued_spin_lock_slowpath() is 94% of the profile, and the gain
-over the mutex is 8%.
+over the mutex is 8%.  At 8 processes the spinlock is 15% slower than the
+mutex was.
 
-Split the list into up to 16 buckets, each with its own lock, in its own
-cacheline.  A file's bucket comes from a hash of its address.  The
-counters become atomic.  A drain sets ->draining and then takes every
-bucket lock once, after which the lists are stable.
+List the files in buckets, each with its own lock in its own cacheline.
 
-Nodes whose files are not listed (no ->release(), no ->mmap()) have no
-buckets.
+A kernfs_open_node starts with one bucket, inside it.  When that bucket's
+lock has not been got at the first try 32 times, it is replaced with an
+array of up to 16, and from then on a file goes to the bucket of the CPU
+which opens it.  The array stays until the kernfs_open_node is freed.
 
-The cost is memory.  With 16 buckets a listed node's kernfs_open_node goes
-from under 100 bytes to 1088, which is a 2k slab object, for as long as
-the node has an open file.  KERNFS_OPEN_BUCKETS_MAX is the knob.  This
-version is for finding out how much there is to gain.
+So a node which is opened by one process at a time, or held open by a few,
+keeps one bucket: 192 bytes where it was about 80.  A node which many
+CPUs open at once pays another 1024 bytes while it is open.
+
+The first version always allocated 16 buckets.  That made one process
+opening and closing a cgroup file 31% slower, because that process
+allocates, clears and frees the kernfs_open_node on every open and close.
+
+Also:
+- The counters are atomic.
+- The fields which every open and close write (the reference count and
+  the counters) have a cacheline of their own, so that the bucket lock is
+  not held across a miss on the fields which are only read.
+- struct kernfs_open_file gets a byte for its bucket number.
+- kernfs_fop_mmap() takes no lock again: nothing else can be writing that
+  file's bits while it runs.
+
+A drain or a grow sets ->frozen, then takes every bucket lock once, after
+which the lists are stable.  Both hold the open file mutex throughout.
 
 Cc: Greg Kroah-Hartman <gregkh@linuxfoundation.org>
 Cc: Tejun Heo <tj@kernel.org>
