@@ -1,41 +1,54 @@
 From: Andrew Morton <akpm@linux-foundation.org>
 Subject: kernfs: split the list of open files into buckets
-Date: Sat, 28 Nov 2026 23:50:00 -0800
+Date: Sun, 29 Nov 2026 01:15:00 -0800
 
-PROTOTYPE, for testing.  Compile-tested only.  Second version.
+PROTOTYPE, for testing.  Compile-tested only.  Third version.
 
 With the open file mutex gone from open and close, 64 processes opening
 and closing one cgroup file are limited by the kernfs_open_node's
 spinlock: queued_spin_lock_slowpath() is 94% of the profile, and the gain
-over the mutex is 8%.  At 8 processes the spinlock is 15% slower than the
+over the mutex is 8%.  At 8 processes the spinlock is 13% slower than the
 mutex was.
 
-List the files in buckets, each with its own lock in its own cacheline.
+List the files in buckets, each with its own lock.
 
 A kernfs_open_node starts with one bucket, inside it.  When that bucket's
 lock has not been got at the first try 32 times, it is replaced with an
-array of up to 16, and from then on a file goes to the bucket of the CPU
-which opens it.  The array stays until the kernfs_open_node is freed.
+array of up to 16, each in its own cacheline, and from then on a file goes
+to the bucket of the CPU which opens it.
 
-So a node which is opened by one process at a time, or held open by a few,
-keeps one bucket: 192 bytes where it was about 80.  A node which many
-CPUs open at once pays another 1024 bytes while it is open.
+A kernfs_open_node which has grown is kept, with its array, until its
+kernfs_node is freed, by holding a reference on itself.  Otherwise a file
+which a few processes keep opening would grow again every time its open
+count passed through zero.
 
-The first version always allocated 16 buckets.  That made one process
-opening and closing a cgroup file 31% slower, because that process
-allocates, clears and frees the kernfs_open_node on every open and close.
+So a file which is opened by one process at a time, or held open by a few,
+has a 128 byte kernfs_open_node while it is open, where it was about 80.
+A file which has been contended keeps 128 + 1024 bytes for the life of the
+node.
 
 Also:
 - The counters are atomic.
-- The fields which every open and close write (the reference count and
-  the counters) have a cacheline of their own, so that the bucket lock is
-  not held across a miss on the fields which are only read.
+- The fields which every open and close write are in the second cacheline
+  of the kernfs_open_node.  The first is only read once the buckets have
+  grown.
 - struct kernfs_open_file gets a byte for its bucket number.
 - kernfs_fop_mmap() takes no lock again: nothing else can be writing that
   file's bits while it runs.
 
 A drain or a grow sets ->frozen, then takes every bucket lock once, after
 which the lists are stable.  Both hold the open file mutex throughout.
+
+Changes since the second version:
+- Deadlock fixed.  A close which had claimed its ->release() could go to
+  grow the buckets first.  That waits for the mutex, which a drain was
+  holding while it waited for that ->release().  The grow is now done
+  after ->release() has returned and been counted.
+- A grown kernfs_open_node is kept.  The second version freed it whenever
+  the last file was closed, which made 2 and 8 processes slower than with
+  no buckets at all.
+- An ungrown kernfs_open_node is 128 bytes, was 192, and is freed with
+  kfree_rcu() again.
 
 Cc: Greg Kroah-Hartman <gregkh@linuxfoundation.org>
 Cc: Tejun Heo <tj@kernel.org>
