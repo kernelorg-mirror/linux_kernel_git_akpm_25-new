@@ -1,0 +1,441 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: kernfs: open and close files with ->release() without the open file mutex
+Date: Sat, 28 Nov 2026 22:00:00 -0800
+
+PROTOTYPE, for testing.  Compile-tested only.
+
+The previous patch left files with ->release() or ->mmap() taking the
+hashed node mutex on every open and close: three times for a file with
+->release(), which is every cgroup file.  The mutex is held across the
+->release() callback.
+
+Take it out of those paths too.
+
+- The kernfs_open_node gets a spinlock for its list and counters.  It is
+  held for a few instructions and never across ->release().
+
+- Whoever sets of->released under the spinlock calls ->release(): the
+  close, or a drain, never both.
+
+- Close takes the file off the list in the same critical section in which
+  it claims ->release().  So one spinlock section for a close, one for an
+  open.
+
+- kernfs_drain_open_files() still takes the mutex, for its whole
+  duration.  It sets ->draining, which makes opens and closes of listed
+  files wait for the mutex, so that it can walk the list and call
+  ->release() and unmap_mapping_range() without the spinlock.  It then
+  waits for ->nr_to_release to reach zero, for closes which had already
+  claimed their ->release().
+
+Changes of behaviour:
+
+- ->release() is no longer called under the node mutex, so two files of
+  one node can be in ->release() at once.  The only kernfs_ops with
+  ->release() are cgroup's.  cgroup_file_release() and the cftype
+  ->release() methods (procs, pressure, memory.peak) work on per-file
+  state, or take their own lock.
+
+- kernfs_fop_mmap() now counts under the spinlock.  It used to increment
+  ->nr_mmapped under the per-file mutex only, while close and drain
+  changed it under the node mutex.
+
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Greg Kroah-Hartman <gregkh@linuxfoundation.org>
+Cc: Tejun Heo <tj@kernel.org>
+Cc: Christian Brauner <brauner@kernel.org>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Ian Kent <raven@themaw.net>
+Cc: Imran Khan <imran.f.khan@oracle.com>
+
+ fs/kernfs/file.c |  252 ++++++++++++++++++++++++++++-----------------
+ 1 file changed, 161 insertions(+), 91 deletions(-)
+
+--- a/fs/kernfs/file.c~kernfs-open-and-close-files-with-release-without-the-open-file-mutex
++++ a/fs/kernfs/file.c
+@@ -12,6 +12,7 @@
+ #include <linux/slab.h>
+ #include <linux/poll.h>
+ #include <linux/refcount.h>
++#include <linux/wait_bit.h>
+ #include <linux/pagemap.h>
+ #include <linux/sched/mm.h>
+ #include <linux/fsnotify.h>
+@@ -26,16 +27,29 @@
+  *
+  * @files only holds the files which kernfs_drain_open_files() may have to
+  * act on: those of nodes with ->release() or ->mmap().  Other files are not
+- * listed, and are opened and closed without the open file mutex.
++ * listed, and are opened and closed with no lock.
++ *
++ * @lock protects @files, @nr_mmapped, @draining and the mmapped and
++ * released bits of the listed files.  It is held for a few instructions
++ * at a time: ->release() is never called under it.
++ *
++ * @nr_to_release counts the listed files whose ->release() has not
++ * returned.  It is raised under @lock and lowered without it.
++ *
++ * While @draining is set, kernfs_drain_open_files() is using the listed
++ * files without @lock.  A file is not taken off the list, so cannot be
++ * freed, until the drain has finished.
+  */
+ struct kernfs_open_node {
+ 	struct rcu_head		rcu_head;
+ 	refcount_t		ref;
+ 	atomic_t		event;
+ 	wait_queue_head_t	poll;
++	spinlock_t		lock;
+ 	struct list_head	files; /* goes through kernfs_open_file.list */
+ 	unsigned int		nr_mmapped;
+-	unsigned int		nr_to_release;
++	atomic_t		nr_to_release;
++	bool			draining;
+ };
+ 
+ /*
+@@ -509,8 +523,13 @@ static int kernfs_fop_mmap(struct file *
+ 
+ 	rc = 0;
+ 	if (!of->mmapped) {
++		struct kernfs_open_node *on = of_on(of);
++
++		/* The active reference keeps a drain away. */
++		spin_lock(&on->lock);
+ 		of->mmapped = true;
+-		of_on(of)->nr_mmapped++;
++		on->nr_mmapped++;
++		spin_unlock(&on->lock);
+ 		of->vm_ops = vma->vm_ops;
+ 	}
+ 	vma->vm_ops = &kernfs_vm_ops;
+@@ -522,6 +541,25 @@ out_unlock:
+ 	return rc;
+ }
+ 
++/*
++ * Take @on->lock once no drain is running.  A drain uses the listed files
++ * without the lock, and holds the open file mutex until it has finished.
++ */
++static void kernfs_lock_open_node(struct kernfs_node *kn,
++				  struct kernfs_open_node *on)
++	__acquires(&on->lock)
++{
++	spin_lock(&on->lock);
++	while (unlikely(on->draining)) {
++		struct mutex *mutex;
++
++		spin_unlock(&on->lock);
++		mutex = kernfs_open_file_mutex_lock(kn);
++		mutex_unlock(mutex);
++		spin_lock(&on->lock);
++	}
++}
++
+ /* Does a file of @kn have to be on the kernfs_open_node's list? */
+ static bool kernfs_of_listed(struct kernfs_node *kn)
+ {
+@@ -551,20 +589,17 @@ static int kernfs_get_open_node(struct k
+ 	struct mutex *mutex;
+ 
+ 	/*
+-	 * The common case: the node is already open and @of need not be
+-	 * listed.  Take a reference and be done, with no mutex.  A
+-	 * kernfs_open_node whose last reference has gone is on its way out;
+-	 * the slow path replaces it.
+-	 */
+-	if (!listed) {
+-		rcu_read_lock();
+-		on = rcu_dereference(kn->attr.open);
+-		if (on && refcount_inc_not_zero(&on->ref)) {
+-			rcu_read_unlock();
+-			return 0;
+-		}
++	 * The common case: the node is already open.  Take a reference with
++	 * no mutex.  A kernfs_open_node whose last reference has gone is on
++	 * its way out; the slow path replaces it.
++	 */
++	rcu_read_lock();
++	on = rcu_dereference(kn->attr.open);
++	if (on && refcount_inc_not_zero(&on->ref)) {
+ 		rcu_read_unlock();
++		goto got_on;
+ 	}
++	rcu_read_unlock();
+ 
+ 	/*
+ 	 * Peek without the mutex: if nothing has this open, we will need a
+@@ -599,19 +634,56 @@ static int kernfs_get_open_node(struct k
+ 		refcount_set(&on->ref, 1);
+ 		atomic_set(&on->event, 1);
+ 		init_waitqueue_head(&on->poll);
++		spin_lock_init(&on->lock);
+ 		INIT_LIST_HEAD(&on->files);
+ 		rcu_assign_pointer(kn->attr.open, on);
+ 	}
+ 
++	mutex_unlock(mutex);
++	kfree(new_on);
++
++got_on:
+ 	if (listed) {
++		/*
++		 * A drain starts with no active references on @kn, but @kn
++		 * can be reactivated while it runs.
++		 */
++		kernfs_lock_open_node(kn, on);
+ 		list_add_tail(&of->list, &on->files);
+ 		if (kn->flags & KERNFS_HAS_RELEASE)
+-			on->nr_to_release++;
++			atomic_inc(&on->nr_to_release);
++		spin_unlock(&on->lock);
+ 	}
++	return 0;
++}
++
++/* Drop a reference on @kn's kernfs_open_node and free it if it was the last. */
++static void kernfs_put_open_node(struct kernfs_node *kn,
++				 struct kernfs_open_node *on)
++{
++	struct mutex *mutex;
++
++	if (!refcount_dec_and_test(&on->ref))
++		return;
+ 
++	/*
++	 * An open may have seen the count at zero and replaced @on already,
++	 * so only clear ->attr.open if it is still @on.  The mutex is taken
++	 * either way, because anyone who found @on under it may still be
++	 * using it.
++	 */
++	mutex = kernfs_open_file_mutex_lock(kn);
++	if (rcu_access_pointer(kn->attr.open) == on)
++		rcu_assign_pointer(kn->attr.open, NULL);
+ 	mutex_unlock(mutex);
+-	kfree(new_on);
+-	return 0;
++	kfree_rcu(on, rcu_head);
++}
++
++/* ->release() of one file has returned. */
++static void kernfs_released_one(struct kernfs_open_node *on)
++{
++	if (atomic_dec_and_test(&on->nr_to_release))
++		wake_up_var(&on->nr_to_release);
+ }
+ 
+ /**
+@@ -622,8 +694,8 @@ static int kernfs_get_open_node(struct k
+  *	@open_failed: ->open() failed, cancel ->release()
+  *
+  *	Unlink @of from list of @kn's associated open files, if it is on it,
+- *	and drop its reference on the kernfs_open_node.  If that was the last
+- *	one, disassociate and free the kernfs_open_node.
++ *	call ->release() if that is still owed, and drop @of's reference on
++ *	the kernfs_open_node.
+  *
+  *	LOCKING:
+  *	None.
+@@ -633,48 +705,40 @@ static void kernfs_unlink_open_file(stru
+ 				    bool open_failed)
+ {
+ 	struct kernfs_open_node *on = of_on(of);
+-	struct mutex *mutex;
+-
+-	if (list_empty(&of->list)) {
+-		/* Not listed: nothing to undo but the reference. */
+-		if (!refcount_dec_and_test(&on->ref))
+-			return;
++	bool release = false;
+ 
+-		/*
+-		 * That was the last reference.  An open may have seen that
+-		 * and replaced @on already, so only clear ->attr.open if it
+-		 * is still @on.  The mutex is taken either way, because
+-		 * anyone who found @on under it may still be using it.
+-		 */
+-		mutex = kernfs_open_file_mutex_lock(kn);
+-		if (rcu_access_pointer(kn->attr.open) == on)
+-			rcu_assign_pointer(kn->attr.open, NULL);
+-		mutex_unlock(mutex);
+-		kfree_rcu(on, rcu_head);
+-		return;
+-	}
++	if (list_empty(&of->list))
++		goto put;
+ 
+-	mutex = kernfs_open_file_mutex_lock(kn);
++	kernfs_lock_open_node(kn, on);
+ 
+ 	if (kn->flags & KERNFS_HAS_RELEASE) {
+-		WARN_ON_ONCE(of->released == open_failed);
+-		if (open_failed)
+-			on->nr_to_release--;
++		WARN_ON_ONCE(open_failed && of->released);
++		if (!of->released && !open_failed) {
++			/* Claim ->release().  A later drain will not see @of. */
++			of->released = true;
++			release = true;
++		}
+ 	}
+ 	if (of->mmapped)
+ 		on->nr_mmapped--;
+ 	list_del_init(&of->list);
+ 
+-	/*
+-	 * @on cannot have been replaced: that is only done, under this
+-	 * mutex, once the reference count is zero.
+-	 */
+-	if (refcount_dec_and_test(&on->ref)) {
+-		rcu_assign_pointer(kn->attr.open, NULL);
+-		kfree_rcu(on, rcu_head);
+-	}
++	spin_unlock(&on->lock);
+ 
+-	mutex_unlock(mutex);
++	if (release) {
++		/*
++		 * A file is never detached without being released.  Don't
++		 * use kernfs_ops(): @kn may be deactivated.
++		 */
++		kn->attr.ops->release(of);
++		kernfs_released_one(on);
++	} else if (open_failed && (kn->flags & KERNFS_HAS_RELEASE)) {
++		/* ->open() failed, so no ->release() is owed. */
++		kernfs_released_one(on);
++	}
++put:
++	kernfs_put_open_node(kn, on);
+ }
+ 
+ static int kernfs_fop_open(struct inode *inode, struct file *file)
+@@ -813,44 +877,11 @@ err_out:
+ 	return error;
+ }
+ 
+-/* used from release/drain to ensure that ->release() is called exactly once */
+-static void kernfs_release_file(struct kernfs_node *kn,
+-				struct kernfs_open_file *of)
+-{
+-	/*
+-	 * @of is guaranteed to have no other file operations in flight and
+-	 * we just want to synchronize release and drain paths.
+-	 * @kernfs_open_file_mutex_ptr(kn) is enough. @of->mutex can't be used
+-	 * here because drain path may be called from places which can
+-	 * cause circular dependency.
+-	 */
+-	lockdep_assert_held(kernfs_open_file_mutex_ptr(kn));
+-
+-	if (!of->released) {
+-		/*
+-		 * A file is never detached without being released and we
+-		 * need to be able to release files which are deactivated
+-		 * and being drained.  Don't use kernfs_ops().
+-		 */
+-		kn->attr.ops->release(of);
+-		of->released = true;
+-		of_on(of)->nr_to_release--;
+-	}
+-}
+-
+ static int kernfs_fop_release(struct inode *inode, struct file *filp)
+ {
+ 	struct kernfs_node *kn = inode->i_private;
+ 	struct kernfs_open_file *of = kernfs_of(filp);
+ 
+-	if (kn->flags & KERNFS_HAS_RELEASE) {
+-		struct mutex *mutex;
+-
+-		mutex = kernfs_open_file_mutex_lock(kn);
+-		kernfs_release_file(kn, of);
+-		mutex_unlock(mutex);
+-	}
+-
+ 	kernfs_unlink_open_file(kn, of, false);
+ 	seq_release(inode, filp);
+ 	kfree(of->prealloc_buf);
+@@ -873,12 +904,18 @@ bool kernfs_should_drain_open_files(stru
+ 
+ 	rcu_read_lock();
+ 	on = rcu_dereference(kn->attr.open);
+-	ret = on && (on->nr_mmapped || on->nr_to_release);
++	ret = on && (data_race(on->nr_mmapped) ||
++		     atomic_read(&on->nr_to_release));
+ 	rcu_read_unlock();
+ 
+ 	return ret;
+ }
+ 
++/*
++ * Unmap the mmapped files of @kn and call ->release() on those which have
++ * not had it.  @kn is deactivated and had no active references when this
++ * was called.
++ */
+ void kernfs_drain_open_files(struct kernfs_node *kn)
+ {
+ 	struct kernfs_open_node *on;
+@@ -887,26 +924,59 @@ void kernfs_drain_open_files(struct kern
+ 
+ 	mutex = kernfs_open_file_mutex_lock(kn);
+ 	on = kernfs_deref_open_node_locked(kn);
+-	if (!on) {
++	if (!on || !refcount_inc_not_zero(&on->ref)) {
+ 		mutex_unlock(mutex);
+ 		return;
+ 	}
+ 
++	/*
++	 * From here until ->draining is cleared the list does not change:
++	 * kernfs_lock_open_node() makes opens and closes wait for the mutex.
++	 * So the list can be walked, and its files used, without the
++	 * spinlock.
++	 */
++	spin_lock(&on->lock);
++	on->draining = true;
++	spin_unlock(&on->lock);
++
+ 	list_for_each_entry(of, &on->files, list) {
+ 		struct inode *inode = file_inode(of->file);
++		bool release = false;
+ 
+-		if (of->mmapped) {
++		if (of->mmapped)
+ 			unmap_mapping_range(inode->i_mapping, 0, 0, 1);
++
++		spin_lock(&on->lock);
++		if (of->mmapped) {
+ 			of->mmapped = false;
+ 			on->nr_mmapped--;
+ 		}
++		if ((kn->flags & KERNFS_HAS_RELEASE) && !of->released) {
++			of->released = true;
++			release = true;
++		}
++		spin_unlock(&on->lock);
+ 
+-		if (kn->flags & KERNFS_HAS_RELEASE)
+-			kernfs_release_file(kn, of);
++		if (release) {
++			/* Don't use kernfs_ops(): @kn is deactivated. */
++			kn->attr.ops->release(of);
++			kernfs_released_one(on);
++		}
+ 	}
+ 
+-	WARN_ON_ONCE(on->nr_mmapped || on->nr_to_release);
++	/*
++	 * A close which claimed its ->release() before the drain began took
++	 * its file off the list then, and may still be in ->release().
++	 */
++	wait_var_event(&on->nr_to_release, !atomic_read(&on->nr_to_release));
++
++	spin_lock(&on->lock);
++	WARN_ON_ONCE(on->nr_mmapped);
++	on->draining = false;
++	spin_unlock(&on->lock);
++
+ 	mutex_unlock(mutex);
++	kernfs_put_open_node(kn, on);
+ }
+ 
+ /*
+_
