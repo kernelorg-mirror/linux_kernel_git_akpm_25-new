@@ -1,0 +1,116 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: kernfs-path-lookup-scalability-improvements-fix
+Date: Sat, 28 Nov 2026 18:00:00 -0800
+
+Annotate the intentionally lockless accesses, after a KCSAN run.  No
+functional change.
+
+- kernfs_read_mode_owner(): data_race() on the three reads inside the
+  seqcount read section.  The retry already makes them safe.  KCSAN
+  reported them twice in 180 seconds.
+
+- kernfs_inode_current(): data_race() on the lockless compare of the
+  inode's copies.  A wrong answer either way is harmless.
+
+- kernfs_refresh_inode(): WRITE_ONCE() for the stores to the inode.
+  Concurrent callers hold kernfs_iattr_rwsem for reading only and store
+  the same values.  This one predates the series.
+
+Each has a comment which says why.
+
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Greg Kroah-Hartman <gregkh@linuxfoundation.org>
+Cc: Tejun Heo <tj@kernel.org>
+Cc: Christian Brauner <brauner@kernel.org>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Ian Kent <raven@themaw.net>
+Cc: Imran Khan <imran.f.khan@oracle.com>
+Cc: Al Viro <viro@zeniv.linux.org.uk>
+Cc: Jan Kara <jack@suse.cz>
+
+ fs/kernfs/inode.c |   45 ++++++++++++++++++++++++++++++++++----------
+ 1 file changed, 35 insertions(+), 10 deletions(-)
+
+--- a/fs/kernfs/inode.c~kernfs-path-lookup-scalability-improvements-fix
++++ a/fs/kernfs/inode.c
+@@ -237,8 +237,9 @@ static inline void set_default_inode_att
+ static inline void set_inode_attr(struct inode *inode,
+ 				  struct kernfs_iattrs *attrs)
+ {
+-	inode->i_uid = attrs->ia_uid;
+-	inode->i_gid = attrs->ia_gid;
++	/* WRITE_ONCE(): see kernfs_refresh_inode() */
++	WRITE_ONCE(inode->i_uid, attrs->ia_uid);
++	WRITE_ONCE(inode->i_gid, attrs->ia_gid);
+ }
+ 
+ /**
+@@ -289,7 +290,15 @@ static void kernfs_refresh_inode(struct
+ {
+ 	struct kernfs_iattrs *attrs;
+ 
+-	inode->i_mode = kn->mode;
++	/*
++	 * Callers hold kernfs_iattr_rwsem for reading only, so two of them
++	 * can store to one inode at the same time.  They store the same
++	 * values, because the node cannot change under the rwsem.
++	 * kernfs_inode_current() reads these fields with no lock at all.
++	 * Both are intended; WRITE_ONCE() says so and keeps the stores
++	 * whole.
++	 */
++	WRITE_ONCE(inode->i_mode, kn->mode);
+ 	attrs = kernfs_iattrs_noalloc(kn);
+ 	if (attrs)
+ 		/*
+@@ -320,27 +329,43 @@ static void kernfs_read_mode_owner(struc
+ 	struct kernfs_iattrs *attrs;
+ 	unsigned int seq;
+ 
++	/*
++	 * The three reads below race with kernfs_set_mode_owner() by design.
++	 * Whatever is read while a setattr is changing these fields is thrown
++	 * away by the retry.  KCSAN knows about seqcount read sections but
++	 * has still been seen to report these reads, rarely.  data_race()
++	 * stops that.  It does not change the generated code.
++	 */
+ 	do {
+ 		seq = read_seqcount_begin(&root->iattr_seq);
+-		*mode = kn->mode;
++		*mode = data_race(kn->mode);
+ 		/* A node without iattrs is owned by root. */
+ 		*uid = GLOBAL_ROOT_UID;
+ 		*gid = GLOBAL_ROOT_GID;
+ 		attrs = READ_ONCE(kn->iattr);
+ 		if (attrs) {
+-			*uid = attrs->ia_uid;
+-			*gid = attrs->ia_gid;
++			*uid = data_race(attrs->ia_uid);
++			*gid = data_race(attrs->ia_gid);
+ 		}
+ 	} while (read_seqcount_retry(&root->iattr_seq, seq));
+ }
+ 
+-/* Are the inode's copies of the mode and owner the ones passed in? */
++/*
++ * Are the inode's copies of the mode and owner the ones passed in?
++ *
++ * The inode is read with no lock, while kernfs_refresh_inode() or
++ * setattr_copy() may be storing to it.  That is intended, hence
++ * data_race().  A wrong answer is harmless either way: a false "no" costs
++ * one trip through the slowpath, and a false "yes" leaves the refresh to
++ * the next caller.  The caller does not use the inode's copies for its
++ * own result.  READ_ONCE() keeps the compiler from reading a field twice.
++ */
+ static bool kernfs_inode_current(struct inode *inode, umode_t mode,
+ 				 kuid_t uid, kgid_t gid)
+ {
+-	return READ_ONCE(inode->i_mode) == mode &&
+-	       READ_ONCE(inode->i_uid.val) == __kuid_val(uid) &&
+-	       READ_ONCE(inode->i_gid.val) == __kgid_val(gid);
++	return data_race(READ_ONCE(inode->i_mode)) == mode &&
++	       data_race(READ_ONCE(inode->i_uid.val)) == __kuid_val(uid) &&
++	       data_race(READ_ONCE(inode->i_gid.val)) == __kgid_val(gid);
+ }
+ 
+ int kernfs_iop_getattr(const struct mnt_idmap *idmap,
+_
