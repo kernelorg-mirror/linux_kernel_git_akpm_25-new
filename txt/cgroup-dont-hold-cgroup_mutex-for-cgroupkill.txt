@@ -1,0 +1,67 @@
+From: Shakeel Butt <shakeel.butt@linux.dev>
+Subject: cgroup: don't hold cgroup_mutex for cgroup.kill
+Date: Sun, 29 Nov 2026 10:35:23 -0800
+
+cgroup.kill holds cgroup_mutex while it signals every task in the subtree.
+It is often used when the system is already in trouble, so it should not
+wait for other cgroup operations, and they should not wait for it.
+
+cgroup_mutex kept the cgroup and its subtree stable, and blocked
+migrations, CLONE_INTO_CGROUP forks and switches to threaded during the
+kill. Replace it:
+
+ - Pin the cgroup with cgroup_kn_break_active(), which also drops the
+   kernfs active reference so that rmdir doesn't wait for the kill. rmdir
+   can now remove the cgroup during the kill. The reference keeps the
+   cgroup in memory, the walk skips removed cgroups, and kernfs lets the
+   write outlive the removal of its file. Commit 071d8e4c2a3b ("kernfs:
+   Relax constraint in draining guard") removed a warning that this
+   overlap could trigger. Walk the subtree under RCU, pin each cgroup
+   while its tasks are killed, and skip empty subtrees.
+
+ - Count the running kills in the top cgroup (nr_subtree_kills). When a
+   task leaves a css_set in a subtree being killed,
+   cgroup_migrate_execute() kills it. This covers moves out of the
+   subtree, moves inside it, and css_set changes from controller changes.
+   Tasks that move in are left alone. A global count of running kills
+   lets migrations skip the check when no kill runs.
+
+ - Kill a CLONE_INTO_CGROUP child if its parent's subtree was being killed
+   at any time during the fork.
+
+ - Several kills can now walk one cgroup at once. Instead of an odd
+   kill_seq, bump it when a walk starts and when it ends, and count the
+   walks in nr_killing.
+
+ - Only an empty cgroup can switch to threaded, but threads from outside
+   could join it while a kill of it still runs, and the checks above
+   would kill their whole process. Make the kill and the switch exclude
+   each other with a CGRP_THREADED flag that changes under css_set_lock:
+   the switch fails with EBUSY while the cgroup is being killed, and
+   cgroup.kill fails with EOPNOTSUPP once a switch has started.
+   cgroup.kill checks for a removed cgroup in the same section.
+
+Document that a process moved out of the tree or inside it during a kill
+is killed, that a process moved in may or may not be, and the new EBUSY.
+
+Tested in a VM, with sleeps added by a debug patch that is not part of
+this series. Tasks moved inside or out of the subtree, and a
+CLONE_INTO_CGROUP child of a task in it, all died. With the matching check
+turned off, they survived. A switch to threaded during a kill failed with
+EBUSY. With that check turned off, an outside thread that joined and
+created a thread took its whole process down. The test_kill and test_core
+selftests pass with lockdep on.
+
+Link: https://patch.msgid.link/20261129183524.1052436-9-shakeel.butt@linux.dev
+Signed-off-by: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Tejun Heo <tj@kernel.org>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Michal Koutný <mkoutny@suse.com>
+Cc: Michal Hocko <mhocko@kernel.org>
+Cc: Roman Gushchin <roman.gushchin@linux.dev>
+Cc: Christian Brauner <brauner@kernel.org>
+Cc: Oleg Nesterov <oleg@redhat.com>
+Cc: Sebastian Andrzej Siewior <bigeasy@linutronix.de>
+Cc: Suren Baghdasaryan <surenb@google.com>
+Cc: T.J. Mercier <tjmercier@google.com>
+Cc: Usama Arif <usama.arif@linux.dev>
