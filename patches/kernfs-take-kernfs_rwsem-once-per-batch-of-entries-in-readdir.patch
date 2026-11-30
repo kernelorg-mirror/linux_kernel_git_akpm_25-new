@@ -1,0 +1,278 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: kernfs: take kernfs_rwsem once per batch of entries in readdir
+Date: Mon, 30 Nov 2026 10:00:00 -0800
+
+Listing directories in cgroupfs or sysfs does not scale.  With 96
+processes each listing its own cgroup directories, a 96-CPU guest lists
+545,000 directories per second in total, where one process manages
+161,000.  92% of the time is in down_read() and up_read().  A single
+process creating and removing cgroups elsewhere in the hierarchy slows
+those listers to 0.64 of that.
+
+kernfs_fop_readdir() drops kernfs_rwsem around dir_emit(), which can
+fault, and takes it again for the next entry.  A cgroup directory has
+dozens of entries, and there is one kernfs_rwsem per filesystem, so every
+lister writes the same reader count twice per entry, and can queue behind
+a waiting writer once per entry.
+
+Copy up to 16 entries per hold of the rwsem and emit the copies with it
+dropped.  The names go into the buffer which the function already
+allocates for one name.  The next batch starts after the last entry
+emitted, found by its hash and name, which is how a listing already
+recovered when its place in the directory had been removed.  No node is
+pinned while entries are emitted; only when dir_emit() runs out of room
+is the entry which did not fit looked up again and pinned for the next
+call, as before.
+
+Also return at once from the call which follows the end of a listing.  It
+was allocating the buffer and taking the rwsem to find nothing.
+
+Listing a directory of 65 entries took the rwsem 67 times.  It now takes
+it 5 times.
+
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Greg Kroah-Hartman <gregkh@linuxfoundation.org>
+Cc: Tejun Heo <tj@kernel.org>
+Cc: Christian Brauner <brauner@kernel.org>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Ian Kent <raven@themaw.net>
+Cc: Imran Khan <imran.f.khan@oracle.com>
+
+ fs/kernfs/dir.c |  183 +++++++++++++++++++++++++++++-----------------
+ 1 file changed, 116 insertions(+), 67 deletions(-)
+
+--- a/fs/kernfs/dir.c~kernfs-take-kernfs_rwsem-once-per-batch-of-entries-in-readdir
++++ a/fs/kernfs/dir.c
+@@ -1916,30 +1916,22 @@ static int kernfs_dir_fop_release(struct
+ }
+ 
+ /*
+- * Find where a listing left off.  @resumed says whether @pos is still that
+- * entry; if not, the search falls back to @hash, keyed by @name if given.
++ * Find where a listing is.  @pos is the entry which the previous call
++ * stopped at and pinned, if it did: use it if it is still that entry, and
++ * drop the reference.  Otherwise search: with @name, for the first entry
++ * after (@hash, @name); without, for the first entry with @hash or more.
+  */
+ static struct kernfs_node *kernfs_dir_pos(const struct ns_common *ns,
+ 	struct kernfs_node *parent, loff_t hash, struct kernfs_node *pos,
+-	const char *name, bool *resumed)
++	const char *name)
+ {
+-	if (resumed)
+-		*resumed = false;
+ 	if (pos) {
+-		/*
+-		 * A rename keeps the hash if the new name hashes the same, so
+-		 * check @name too.  Otherwise the caller would step over the
+-		 * entry now sitting where @pos used to be.
+-		 */
+ 		int valid = kernfs_active(pos) &&
+ 			rcu_access_pointer(pos->__parent) == parent &&
+-			hash == pos->hash &&
+-			(!name || !strcmp(name, kernfs_rcu_name(pos)));
++			hash == pos->hash;
+ 		kernfs_put(pos);
+ 		if (!valid)
+ 			pos = NULL;
+-		else if (resumed)
+-			*resumed = true;
+ 	}
+ 	if (!pos && (hash > 1) && (hash < INT_MAX)) {
+ 		struct rb_node *node = parent->dir.children.rb_node;
+@@ -1972,84 +1964,141 @@ static struct kernfs_node *kernfs_dir_po
+ 	return pos;
+ }
+ 
+-static struct kernfs_node *kernfs_dir_next_pos(const struct ns_common *ns,
+-	struct kernfs_node *parent, loff_t hash, struct kernfs_node *pos,
+-	const char *name)
++/* The entry after @pos which a listing of @ns shows.  kernfs_rwsem is held. */
++static struct kernfs_node *kernfs_dir_next(const struct ns_common *ns,
++					   struct kernfs_node *pos)
+ {
+-	bool resumed;
++	do {
++		struct rb_node *node = rb_next(&pos->rb);
+ 
+-	pos = kernfs_dir_pos(ns, parent, hash, pos, name, &resumed);
+-	/* Step over @pos only if it survived; @name finds the spot if not. */
+-	if (pos && resumed) {
+-		do {
+-			struct rb_node *node = rb_next(&pos->rb);
+-			if (!node)
+-				pos = NULL;
+-			else
+-				pos = rb_to_kn(node);
+-		} while (pos && (!kernfs_active(pos) ||
+-			kernfs_ns_id(pos->ns) != kernfs_ns_id(ns)));
+-	}
++		pos = node ? rb_to_kn(node) : NULL;
++	} while (pos && (!kernfs_active(pos) ||
++			 kernfs_ns_id(pos->ns) != kernfs_ns_id(ns)));
+ 	return pos;
+ }
+ 
++/* How many entries kernfs_fop_readdir() takes under one hold of kernfs_rwsem */
++#define KERNFS_READDIR_BATCH	16
++
++struct kernfs_readdir_ent {
++	const char	*name;
++	u64		ino;
++	unsigned int	hash;
++	unsigned short	len;
++	unsigned char	type;
++};
++
+ static int kernfs_fop_readdir(struct file *file, struct dir_context *ctx)
+ {
+ 	struct dentry *dentry = file->f_path.dentry;
+ 	struct kernfs_node *parent = kernfs_dentry_node(dentry);
+-	struct kernfs_node *pos = file->private_data;
+-	char *name __free(kfree) = NULL;
+-	struct kernfs_root *root;
++	struct kernfs_readdir_ent ents[KERNFS_READDIR_BATCH];
++	struct kernfs_readdir_ent *last = NULL;
+ 	const struct ns_common *ns = NULL;
++	struct kernfs_root *root;
++	struct kernfs_node *pos;
+ 
+ 	if (!dir_emit_dots(file, ctx))
+ 		return 0;
+ 
+ 	/*
+-	 * One buffer for the call, holding the name of the entry the listing
+-	 * is on.  PATH_MAX: kernfs bounds no single name.
++	 * A listing ends with a call which finds nothing left.  Don't
++	 * allocate and take kernfs_rwsem to find that out again.
++	 */
++	if (ctx->pos >= INT_MAX)
++		return 0;
++
++	/*
++	 * One buffer for the call, holding the names of a batch of entries.
++	 * PATH_MAX: kernfs bounds no single name.
+ 	 */
+-	name = kmalloc(PATH_MAX, GFP_KERNEL);
+-	if (!name)
++	char *names __free(kfree) = kmalloc(PATH_MAX, GFP_KERNEL);
++	if (!names)
+ 		return -ENOMEM;
+ 
+ 	root = kernfs_root(parent);
+-	down_read(&root->kernfs_rwsem);
+ 
+-	if (kernfs_ns_enabled(parent))
+-		ns = kernfs_info(dentry->d_sb)->ns;
++	/*
++	 * dir_emit() can fault, so it runs unlocked.  There is one
++	 * kernfs_rwsem per root, and taking it for each entry made every
++	 * reader of every directory write its reader count twice per entry.
++	 * So copy a batch of entries per hold, and emit the copies.
++	 */
++	do {
++		unsigned int n = 0, used = 0, i;
+ 
+-	for (pos = kernfs_dir_pos(ns, parent, ctx->pos, pos, NULL, NULL);
+-	     pos;
+-	     pos = kernfs_dir_next_pos(ns, parent, ctx->pos, pos, name)) {
+-		unsigned int type = fs_umode_to_dtype(pos->mode);
+-		ino_t ino = kernfs_ino(pos);
+-		int len;
++		down_read(&root->kernfs_rwsem);
+ 
+-		/*
+-		 * The copy is also the resume key, so a truncated name would
+-		 * resume here again.  getname() caps a path, so only an
+-		 * in-kernel caller can get here; end the listing instead.
+-		 */
+-		len = strscpy(name, kernfs_rcu_name(pos), PATH_MAX);
+-		if (WARN_ON_ONCE(len < 0))
+-			break;
+-
+-		ctx->pos = pos->hash;
+-		file->private_data = pos;
+-		kernfs_get(pos);
++		if (kernfs_ns_enabled(parent))
++			ns = kernfs_info(dentry->d_sb)->ns;
++
++		if (last) {
++			/* Carry on after the last entry which was emitted. */
++			pos = kernfs_dir_pos(ns, parent, last->hash, NULL,
++					     last->name);
++		} else {
++			/* Start where the previous call stopped. */
++			pos = kernfs_dir_pos(ns, parent, ctx->pos,
++					     file->private_data, NULL);
++			file->private_data = NULL;
++		}
++
++		for (; pos && n < KERNFS_READDIR_BATCH;
++		     pos = kernfs_dir_next(ns, pos)) {
++			struct kernfs_readdir_ent *e = &ents[n];
++			const char *s = kernfs_rcu_name(pos);
++			size_t len = strlen(s);
++
++			if (len >= PATH_MAX - used) {
++				/* It goes at the start of the next batch... */
++				if (n)
++					break;
++				/*
++				 * ...unless it cannot fit in one.  getname()
++				 * caps a path, so only an in-kernel caller
++				 * can get here; end the listing.
++				 */
++				WARN_ON_ONCE(1);
++				pos = NULL;
++				break;
++			}
++
++			e->name = memcpy(names + used, s, len + 1);
++			e->len = len;
++			e->hash = pos->hash;
++			e->ino = kernfs_ino(pos);
++			e->type = fs_umode_to_dtype(pos->mode);
++
++			used += len + 1;
++			n++;
++		}
+ 
+-		/*
+-		 * dir_emit() can fault, so run it unlocked.  @pos is pinned
+-		 * above and kernfs_dir_pos() rechecks it on the way back.
+-		 */
+ 		up_read(&root->kernfs_rwsem);
+-		if (!dir_emit(ctx, name, len, ino, type))
++
++		for (i = 0; i < n; i++) {
++			last = &ents[i];
++			ctx->pos = last->hash;
++			if (dir_emit(ctx, last->name, last->len, last->ino,
++				     last->type))
++				continue;
++
++			/*
++			 * No room.  The next call starts at this entry: pin
++			 * it for kernfs_dir_pos(), which tells entries with
++			 * the same hash apart that way.
++			 */
++			down_read(&root->kernfs_rwsem);
++			pos = kernfs_find_ns(parent, last->name, ns);
++			if (pos && kernfs_active(pos))
++				kernfs_get(pos);
++			else
++				pos = NULL;
++			up_read(&root->kernfs_rwsem);
++			file->private_data = pos;
+ 			return 0;
+-		down_read(&root->kernfs_rwsem);
+-	}
+-	up_read(&root->kernfs_rwsem);
+-	file->private_data = NULL;
++		}
++	} while (pos);
++
+ 	ctx->pos = INT_MAX;
+ 	return 0;
+ }
+_

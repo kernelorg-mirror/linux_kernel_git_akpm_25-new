@@ -1,0 +1,51 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: kernfs: cache symlink bodies and follow symlinks in RCU walk
+Date: Mon, 30 Nov 2026 10:05:00 -0800
+
+Paths which go through a sysfs symlink, which is everything under
+/sys/class and /sys/block, get slower as CPUs are added.  In a 96-CPU
+guest, processes which each stat() a file of their own network device
+through /sys/class/net manage 2.9 million calls per second with 16
+processes and 1.2 million with 96.  The same files by their /sys/devices
+paths manage 57.6 million.  One process alone is half as fast through the
+symlink as around it.
+
+kernfs_iop_get_link() refuses RCU walk.  The walk then takes references on
+the dentries of the rest of the path, and the processes fight over the
+d_lock of every directory they share.  kernfs_iop_get_link() itself
+allocates a page and takes kernfs_rwsem to build the path to the target,
+on every call: readlink() from 96 processes is at 24% efficiency.
+
+The body of a symlink is made of the names of the nodes between its
+directory and its target, so only kernfs_rename_ns() can change it.
+Compute it once and keep it on the node:
+
+- kn->symlink.body points to the body, which is found with RCU and
+  pinned with a reference count for as long as a path walk uses it.
+  ->get_link() takes that reference in RCU walk too, and hands it to the
+  delayed_call.
+
+- kernfs_root->symlink_gen is advanced by every rename.  A body
+  remembers its value from when it was computed, and is stale when they
+  differ.  RCU walk gets -ECHILD for a stale or absent body, and the
+  lookup which follows recomputes and replaces it under kernfs_rwsem, as
+  before.
+
+- A replaced body is freed when its last walker lets go, so bodies do not
+  accumulate.
+
+The cost is a few dozen bytes per symlink which has been followed, and
+that a rename anywhere under a root makes each of its symlinks recompute
+its body once.
+
+Not addressed: the first walk through a symlink's inode still leaves RCU
+walk, to update its atime.  On a read-only mount that update fails and
+every walk leaves RCU walk for it.
+
+Cc: Greg Kroah-Hartman <gregkh@linuxfoundation.org>
+Cc: Tejun Heo <tj@kernel.org>
+Cc: Christian Brauner <brauner@kernel.org>
+Cc: Al Viro <viro@zeniv.linux.org.uk>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Ian Kent <raven@themaw.net>
+Cc: Imran Khan <imran.f.khan@oracle.com>

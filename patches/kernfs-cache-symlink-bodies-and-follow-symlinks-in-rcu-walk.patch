@@ -1,0 +1,295 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: kernfs: cache symlink bodies and follow symlinks in RCU walk
+Date: Mon, 30 Nov 2026 10:05:00 -0800
+
+Paths which go through a sysfs symlink, which is everything under
+/sys/class and /sys/block, get slower as CPUs are added.  In a 96-CPU
+guest, processes which each stat() a file of their own network device
+through /sys/class/net manage 2.9 million calls per second with 16
+processes and 1.2 million with 96.  The same files by their /sys/devices
+paths manage 57.6 million.  One process alone is half as fast through the
+symlink as around it.
+
+kernfs_iop_get_link() refuses RCU walk.  The walk then takes references on
+the dentries of the rest of the path, and the processes fight over the
+d_lock of every directory they share.  kernfs_iop_get_link() itself
+allocates a page and takes kernfs_rwsem to build the path to the target,
+on every call: readlink() from 96 processes is at 24% efficiency.
+
+The body of a symlink is made of the names of the nodes between its
+directory and its target, so only kernfs_rename_ns() can change it.
+Compute it once and keep it on the node:
+
+- kn->symlink.body points to the body, which is found with RCU and
+  pinned with a reference count for as long as a path walk uses it.
+  ->get_link() takes that reference in RCU walk too, and hands it to the
+  delayed_call.
+
+- kernfs_root->symlink_gen is advanced by every rename.  A body
+  remembers its value from when it was computed, and is stale when they
+  differ.  RCU walk gets -ECHILD for a stale or absent body, and the
+  lookup which follows recomputes and replaces it under kernfs_rwsem, as
+  before.
+
+- A replaced body is freed when its last walker lets go, so bodies do not
+  accumulate.
+
+The cost is a few dozen bytes per symlink which has been followed, and
+that a rename anywhere under a root makes each of its symlinks recompute
+its body once.
+
+Not addressed: the first walk through a symlink's inode still leaves RCU
+walk, to update its atime.  On a read-only mount that update fails and
+every walk leaves RCU walk for it.
+
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Greg Kroah-Hartman <gregkh@linuxfoundation.org>
+Cc: Tejun Heo <tj@kernel.org>
+Cc: Christian Brauner <brauner@kernel.org>
+Cc: Al Viro <viro@zeniv.linux.org.uk>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Ian Kent <raven@themaw.net>
+Cc: Imran Khan <imran.f.khan@oracle.com>
+
+ fs/kernfs/dir.c             |   11 ++-
+ fs/kernfs/kernfs-internal.h |   11 ++-
+ fs/kernfs/symlink.c         |  122 +++++++++++++++++++++++++++++++---
+ include/linux/kernfs.h      |    4 +
+ 4 files changed, 137 insertions(+), 11 deletions(-)
+
+--- a/fs/kernfs/dir.c~kernfs-cache-symlink-bodies-and-follow-symlinks-in-rcu-walk
++++ a/fs/kernfs/dir.c
+@@ -611,9 +611,10 @@ void kernfs_put(struct kernfs_node *kn)
+ 			  rcu_dereference(kn->name), atomic_read(&kn->active));
+ 	}
+ 
+-	if (kernfs_type(kn) == KERNFS_LINK)
++	if (kernfs_type(kn) == KERNFS_LINK) {
+ 		kernfs_put(kn->symlink.target_kn);
+-	else if (kernfs_type(kn) == KERNFS_FILE)
++		kernfs_free_link_body(kn);
++	} else if (kernfs_type(kn) == KERNFS_FILE)
+ 		kernfs_free_open_node(kn);
+ 
+ 	if (kn->iattr)
+@@ -1891,6 +1892,12 @@ int kernfs_rename_ns(struct kernfs_node
+ 
+ 	write_unlock_irq(&root->kernfs_rename_lock);
+ 
++	/*
++	 * The body of a symlink is made of the names between its directory
++	 * and its target.  Any of them may have had @kn on that path.
++	 */
++	WRITE_ONCE(root->symlink_gen, root->symlink_gen + 1);
++
+ 	if (reparent)
+ 		kernfs_put(old_parent);
+ 
+--- a/fs/kernfs/kernfs-internal.h~kernfs-cache-symlink-bodies-and-follow-symlinks-in-rcu-walk
++++ a/fs/kernfs/kernfs-internal.h
+@@ -64,9 +64,17 @@ struct kernfs_root {
+ 	 * setattr only.
+ 	 *
+ 	 * Every path walk reads this and the locks above are written all the
+-	 * time, so it has a cacheline to itself.  Keep it last.
++	 * time, so it starts a cacheline of things which are read all the
++	 * time and seldom written.  Keep them last.
+ 	 */
+ 	seqcount_t		iattr_seq ____cacheline_aligned_in_smp;
++
++	/*
++	 * Advanced by kernfs_rename_ns(), under kernfs_rwsem.  A cached
++	 * symlink body is good while this is what it was when the body was
++	 * computed.
++	 */
++	unsigned long		symlink_gen;
+ };
+ 
+ /* +1 to avoid triggering overflow warning when negating it */
+@@ -230,6 +238,7 @@ void kernfs_free_open_node(struct kernfs
+  * symlink.c
+  */
+ extern const struct inode_operations kernfs_symlink_iops;
++void kernfs_free_link_body(struct kernfs_node *kn);
+ 
+ /*
+  * kernfs locks
+--- a/fs/kernfs/symlink.c~kernfs-cache-symlink-bodies-and-follow-symlinks-in-rcu-walk
++++ a/fs/kernfs/symlink.c
+@@ -10,9 +10,96 @@
+ #include <linux/fs.h>
+ #include <linux/gfp.h>
+ #include <linux/namei.h>
++#include <linux/refcount.h>
++#include <linux/slab.h>
+ 
+ #include "kernfs-internal.h"
+ 
++/*
++ * The body of a symlink: the path from its directory to its target.  It is
++ * made of the names of the nodes between the two, so only
++ * kernfs_rename_ns() can change it.  It is computed when a lookup first
++ * needs it and kept at kn->symlink.body, so that following the symlink
++ * takes no lock and can be done in RCU walk.
++ *
++ * @gen is kernfs_root->symlink_gen from when the body was computed.  Any
++ * rename under the root advances that, which makes every body stale; a
++ * stale body is replaced by the next lookup which is allowed to sleep.
++ *
++ * A body is found with RCU and held with @ref.  The node has one reference
++ * until the body is replaced or the node is freed.  Each path walk which is
++ * using the body has one, dropped by its delayed_call.
++ */
++struct kernfs_link_body {
++	struct rcu_head		rcu;
++	refcount_t		ref;
++	unsigned long		gen;
++	char			path[];
++};
++
++static void kernfs_put_link_body(struct kernfs_link_body *body)
++{
++	if (body && refcount_dec_and_test(&body->ref))
++		kfree_rcu(body, rcu);
++}
++
++/* The delayed_call of a path walk.  Can run in RCU walk: must not sleep. */
++static void kernfs_put_link(void *body)
++{
++	kernfs_put_link_body(body);
++}
++
++/* @kn is being freed. */
++void kernfs_free_link_body(struct kernfs_node *kn)
++{
++	kernfs_put_link_body(rcu_dereference_protected(kn->symlink.body, true));
++}
++
++/* Get @kn's body, if it has one and it is not stale.  Does not sleep. */
++static struct kernfs_link_body *kernfs_get_link_body(struct kernfs_node *kn)
++{
++	struct kernfs_link_body *body;
++
++	guard(rcu)();
++	body = rcu_dereference(kn->symlink.body);
++	if (!body || body->gen != READ_ONCE(kernfs_root(kn)->symlink_gen))
++		return NULL;
++	/* Fails if it was replaced, or @kn freed, since the dereference. */
++	if (!refcount_inc_not_zero(&body->ref))
++		return NULL;
++	return body;
++}
++
++/*
++ * Make @path, computed when kernfs_root->symlink_gen was @gen, the body of
++ * @kn.  Returns it with a reference for the caller, or NULL.
++ */
++static struct kernfs_link_body *kernfs_set_link_body(struct kernfs_node *kn,
++						     const char *path,
++						     unsigned long gen)
++{
++	struct kernfs_link_body *body, *old;
++	size_t len = strlen(path);
++
++	body = kmalloc_flex(*body, path, len + 1);
++	if (!body)
++		return NULL;
++
++	/* One for @kn, one for the caller. */
++	refcount_set(&body->ref, 2);
++	body->gen = gen;
++	memcpy(body->path, path, len + 1);
++
++	/*
++	 * Two lookups can do this at once, and a rename can have come since
++	 * @path was computed.  Whichever body is left here is either right
++	 * or has a stale @gen.
++	 */
++	old = unrcu_pointer(xchg(&kn->symlink.body, RCU_INITIALIZER(body)));
++	kernfs_put_link_body(old);
++	return body;
++}
++
+ /**
+  * kernfs_create_link - create a symlink
+  * @parent: directory to create the symlink in
+@@ -120,7 +207,7 @@ static int kernfs_get_target_path(struct
+ 	return 0;
+ }
+ 
+-static int kernfs_getlink(struct inode *inode, char *path)
++static int kernfs_getlink(struct inode *inode, char *path, unsigned long *gen)
+ {
+ 	struct kernfs_node *kn = inode->i_private;
+ 	struct kernfs_node *parent;
+@@ -129,6 +216,7 @@ static int kernfs_getlink(struct inode *
+ 	int error;
+ 
+ 	down_read(&root->kernfs_rwsem);
++	*gen = root->symlink_gen;
+ 	parent = kernfs_parent(kn);
+ 	error = kernfs_get_target_path(parent, target, path);
+ 	up_read(&root->kernfs_rwsem);
+@@ -140,21 +228,39 @@ static const char *kernfs_iop_get_link(s
+ 				       struct inode *inode,
+ 				       struct delayed_call *done)
+ {
+-	char *body;
++	struct kernfs_node *kn = inode->i_private;
++	struct kernfs_link_body *body;
++	unsigned long gen;
++	char *path;
+ 	int error;
+ 
++	/* The usual case, and the only one which RCU walk can do. */
++	body = kernfs_get_link_body(kn);
++	if (body) {
++		set_delayed_call(done, kernfs_put_link, body);
++		return body->path;
++	}
++
+ 	if (!dentry)
+ 		return ERR_PTR(-ECHILD);
+-	body = kzalloc(PAGE_SIZE, GFP_KERNEL);
+-	if (!body)
++	path = kzalloc(PAGE_SIZE, GFP_KERNEL);
++	if (!path)
+ 		return ERR_PTR(-ENOMEM);
+-	error = kernfs_getlink(inode, body);
++	error = kernfs_getlink(inode, path, &gen);
+ 	if (unlikely(error < 0)) {
+-		kfree(body);
++		kfree(path);
+ 		return ERR_PTR(error);
+ 	}
+-	set_delayed_call(done, kfree_link, body);
+-	return body;
++
++	body = kernfs_set_link_body(kn, path, gen);
++	if (!body) {
++		/* No memory to keep it.  Use the buffer, as before. */
++		set_delayed_call(done, kfree_link, path);
++		return path;
++	}
++	kfree(path);
++	set_delayed_call(done, kernfs_put_link, body);
++	return body->path;
+ }
+ 
+ const struct inode_operations kernfs_symlink_iops = {
+--- a/include/linux/kernfs.h~kernfs-cache-symlink-bodies-and-follow-symlinks-in-rcu-walk
++++ a/include/linux/kernfs.h
+@@ -176,8 +176,12 @@ struct kernfs_elem_dir {
+ 	unsigned long		rev;
+ };
+ 
++struct kernfs_link_body;
++
+ struct kernfs_elem_symlink {
+ 	struct kernfs_node	*target_kn;
++	/* the path to @target_kn, once a lookup has needed it */
++	struct kernfs_link_body __rcu *body;
+ };
+ 
+ struct kernfs_elem_attr {
+_
