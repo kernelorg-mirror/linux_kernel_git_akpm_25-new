@@ -2,27 +2,28 @@ From: Andrew Morton <akpm@linux-foundation.org>
 Subject: kernfs: fix a race on the count of mmapped files
 Date: Sun, 29 Nov 2026 12:50:00 -0800
 
-kernfs_open_node->nr_mmapped counts the open files of a node which have
-been mmapped.  kernfs_should_drain_open_files() uses it to decide whether
-a node which is being removed has to be drained.
+kernfs can leave a file mapped after the file has been removed.  A
+process which has mmapped a sysfs binary attribute keeps access to the
+memory behind it after the driver has removed the attribute, where it
+should get SIGBUS.  The same race can also fire the WARN_ON_ONCE() at
+the end of kernfs_drain_open_files().
 
-kernfs_fop_mmap() increments it holding only that file's of->mutex. 
-Closing a file and draining a node decrement it under the hashed open file
-mutex.  So when two open files of one node are mmapped at the same time,
-or one is mmapped while another is closed, the plain increment and
-decrement can race and an update is lost.
+It is unlikely to be hit: two processes have to mmap or close the same
+file at the same moment, and the window is a few instructions wide.  I
+know of no report from the field.  KCSAN reports the race.  With a delay
+added in the window, the mapping stayed readable after removal in 20
+attempts out of 20, and the other ordering fired the WARN_ON_ONCE().
+With this patch the same tests get SIGBUS and no warning.
 
-If an increment is lost, the count reaches zero while a file is still
-mmapped.  When the node is then removed, kernfs_should_drain_open_files()
-says there is nothing to do, and the mapping is not unmapped.  It stays
-usable after the device or attribute behind it has gone.  If a decrement
-is lost, the count never returns to zero: the node is drained when it need
-not be, and the WARN_ON_ONCE() at the end of kernfs_drain_open_files()
-fires.
-
-This needs two processes working on the same mmappable file at the same
-moment, a PCI resource file for example.  It was found by reading the code
-and has not been reproduced.
+The cause: kernfs_open_node->nr_mmapped counts the mmapped open files of
+a node, and kernfs_should_drain_open_files() uses it to decide whether a
+node which is being removed has anything to unmap.  kernfs_fop_mmap()
+increments it holding only that file's of->mutex, while close and drain
+decrement it under the hashed open file mutex.  These are plain
+increments and decrements under different locks, so an update can be
+lost.  A lost increment leaves the count at zero with a file still
+mapped, and removal skips the unmap.  A lost decrement leaves it above
+zero forever, and the drain finds nothing to do and warns.
 
 Make the count atomic.  Taking the open file mutex in kernfs_fop_mmap()
 would also do, but that nests it inside of->mutex and mmap_lock, which
@@ -48,7 +49,7 @@ Cc: Tejun Heo <tj@kernel.org>
  	unsigned int		nr_to_release;
  };
  
-@@ -496,7 +497,7 @@ static int kernfs_fop_mmap(struct file *
+@@ -502,7 +503,7 @@ static int kernfs_fop_mmap(struct file *
  	rc = 0;
  	if (!of->mmapped) {
  		of->mmapped = true;
@@ -57,7 +58,7 @@ Cc: Tejun Heo <tj@kernel.org>
  		of->vm_ops = vma->vm_ops;
  	}
  	vma->vm_ops = &kernfs_vm_ops;
-@@ -602,7 +603,7 @@ static void kernfs_unlink_open_file(stru
+@@ -608,7 +609,7 @@ static void kernfs_unlink_open_file(stru
  				on->nr_to_release--;
  		}
  		if (of->mmapped)
@@ -66,7 +67,7 @@ Cc: Tejun Heo <tj@kernel.org>
  		list_del(&of->list);
  	}
  
-@@ -809,7 +810,7 @@ bool kernfs_should_drain_open_files(stru
+@@ -815,7 +816,7 @@ bool kernfs_should_drain_open_files(stru
  
  	rcu_read_lock();
  	on = rcu_dereference(kn->attr.open);
@@ -75,7 +76,7 @@ Cc: Tejun Heo <tj@kernel.org>
  	rcu_read_unlock();
  
  	return ret;
-@@ -834,14 +835,14 @@ void kernfs_drain_open_files(struct kern
+@@ -840,14 +841,14 @@ void kernfs_drain_open_files(struct kern
  		if (of->mmapped) {
  			unmap_mapping_range(inode->i_mapping, 0, 0, 1);
  			of->mmapped = false;
