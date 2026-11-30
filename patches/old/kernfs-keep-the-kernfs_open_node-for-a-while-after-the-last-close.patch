@@ -31,15 +31,15 @@ once holds that for all of them at the same time.  Reading 13,210 files
 took the kmalloc-128 cache from 5,880 objects to 19,620.  Ten seconds
 later it was at 6,240.
 
-Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
 Cc: Greg Kroah-Hartman <gregkh@linuxfoundation.org>
 Cc: Tejun Heo <tj@kernel.org>
 Cc: Christian Brauner <brauner@kernel.org>
 Cc: Shakeel Butt <shakeel.butt@linux.dev>
 Cc: Ian Kent <raven@themaw.net>
 Cc: Imran Khan <imran.f.khan@oracle.com>
+---
 
- fs/kernfs/file.c |  180 +++++++++++++++++++++++++++++++++------------
+ fs/kernfs/file.c |  180 +++++++++++++++++++++++++++++-----------
  1 file changed, 134 insertions(+), 46 deletions(-)
 
 --- a/fs/kernfs/file.c~kernfs-keep-the-kernfs_open_node-for-a-while-after-the-last-close
@@ -54,7 +54,7 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
  #include <linux/pagemap.h>
  #include <linux/sched/mm.h>
  #include <linux/fsnotify.h>
-@@ -21,23 +22,45 @@
+@@ -21,24 +22,46 @@
  
  /*
   * A kernfs_open_node is kept alive by @ref: one reference for each open
@@ -89,7 +89,8 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
  	atomic_t		event;
  	wait_queue_head_t	poll;
  	struct list_head	files; /* goes through kernfs_open_file.list */
- 	unsigned int		nr_mmapped;
+ 	/* incremented by mmap, which does not hold the open file mutex */
+ 	atomic_t		nr_mmapped;
  	unsigned int		nr_to_release;
 +	struct kernfs_node	*kn;
 +	struct llist_node	idle;
@@ -103,7 +104,7 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
  /*
   * kernfs_notify() may be called from any context and bounces notifications
   * through a work item.  To minimize space overhead in kernfs_node, the
-@@ -559,7 +582,7 @@ static int kernfs_get_open_node(struct k
+@@ -566,7 +589,7 @@ static int kernfs_get_open_node(struct k
  	if (!listed) {
  		rcu_read_lock();
  		on = rcu_dereference(kn->attr.open);
@@ -112,7 +113,7 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
  			rcu_read_unlock();
  			return 0;
  		}
-@@ -578,10 +601,10 @@ static int kernfs_get_open_node(struct k
+@@ -585,10 +608,10 @@ static int kernfs_get_open_node(struct k
  	on = kernfs_deref_open_node_locked(kn);
  
  	/*
@@ -126,7 +127,7 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
  		on = NULL;
  
  	if (!on) {
-@@ -596,10 +619,14 @@ static int kernfs_get_open_node(struct k
+@@ -603,10 +626,14 @@ static int kernfs_get_open_node(struct k
  				return -ENOMEM;
  			}
  		}
@@ -142,7 +143,7 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
  		rcu_assign_pointer(kn->attr.open, on);
  	}
  
-@@ -614,6 +641,92 @@ static int kernfs_get_open_node(struct k
+@@ -621,6 +648,92 @@ static int kernfs_get_open_node(struct k
  	return 0;
  }
  
@@ -235,7 +236,7 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
  /**
   *	kernfs_unlink_open_file - Unlink @of from @kn.
   *
-@@ -622,8 +735,7 @@ static int kernfs_get_open_node(struct k
+@@ -629,8 +742,7 @@ static int kernfs_get_open_node(struct k
   *	@open_failed: ->open() failed, cancel ->release()
   *
   *	Unlink @of from list of @kn's associated open files, if it is on it,
@@ -245,7 +246,7 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
   *
   *	LOCKING:
   *	None.
-@@ -635,46 +747,22 @@ static void kernfs_unlink_open_file(stru
+@@ -642,46 +754,22 @@ static void kernfs_unlink_open_file(stru
  	struct kernfs_open_node *on = of_on(of);
  	struct mutex *mutex;
  
@@ -277,7 +278,7 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
 -			on->nr_to_release--;
 -	}
 -	if (of->mmapped)
--		on->nr_mmapped--;
+-		atomic_dec(&on->nr_mmapped);
 -	list_del_init(&of->list);
 +		if (kn->flags & KERNFS_HAS_RELEASE) {
 +			WARN_ON_ONCE(of->released == open_failed);
@@ -285,7 +286,7 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
 +				on->nr_to_release--;
 +		}
 +		if (of->mmapped)
-+			on->nr_mmapped--;
++			atomic_dec(&on->nr_mmapped);
 +		list_del_init(&of->list);
  
 -	/*

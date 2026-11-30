@@ -4,59 +4,64 @@ Date: Sun, 29 Nov 2026 12:45:00 -0800
 
 Patch series "kernfs: take the open file mutex out of open and close".
 
-Every open and every close of a kernfs file takes the hashed node mutex,
-to put the file on its node's list of open files and take it off again.
+Processes which open and close the same sysfs or cgroup file all queue on
+one mutex.  However many CPUs are doing it, one file gets about 1.1
+million open+close per second in total, with the time going to osq_lock().
+
+With this series, in a 64-CPU guest, N processes on one file:
+
+                            sysfs file    cgroup file
+    open+close
+      8 processes           2.0x          2.2x
+      64 processes          4.3x          4.6x
+    open+read+close
+      8 processes           1.3x          1.4x
+      64 processes          2.5x          2.6x
+
+One process alone, and processes which use different files, see no
+change.  At 64 processes no lock is left in the profile.
+
+This also takes back what "kernfs: lockless path lookup and stat()" cost
+this case.  That series made 16 or more processes on one file 2% to 5%
+slower, by removing the lookup contention which had been keeping them off
+this mutex.
+
+And ->release() is no longer called under the mutex, so a release which
+sleeps no longer holds up opens and closes of the other files which hash
+to the same mutex.
+
+The mutex is the hashed open file mutex.  Every open and every close takes
+it, to put the file on its node's list of open files and to take it off.
 A file with ->release(), which is every cgroup file, takes it three times.
-Processes which open the same file all use the same mutex.  With 64 of
-them it limits both sysfs and cgroupfs to about 1.1 million open+close per
-second, with osq_lock() at 87% of the profile.
-
-"kernfs: lockless path lookup and stat()" made that 2% to 5% worse, by
-taking away the lookup contention which was keeping processes off this
-mutex.  This series is the fix for that, and more.
-
-The list is only walked by kernfs_drain_open_files(), and only matters
+But the list is only walked by kernfs_drain_open_files(), and only matters
 there for files which are mmapped or have ->release().  So:
 
-Patch 1 keeps the kernfs_open_node alive with a reference count, where it
-was the list being non-empty, and stops listing files which have neither
-->release() nor ->mmap().  Those open and close with no mutex.
+Patch 1 stops listing the files which have neither.  They open and close
+with an RCU lookup and a reference count.  That is most of sysfs.
 
-Patch 2 keeps the kernfs_open_node for about a second after its last
-close.  A process which opens a file which nothing else has open, which is
-the usual case, was allocating one and taking the mutex twice every time.
-
-Patch 3 does the files which are still listed.  Their lists get spinlocks,
+Patch 2 does the files which are still listed.  Their lists get spinlocks,
 which are split when contended, and ->release() is called with no lock.
 Only a drain, which runs when a node is removed, still takes the mutex.
 
-Measured on the prototypes of these patches, in a 64-CPU guest, against
-the same kernel without them.  One file, opened, read and closed in a loop
-by N processes:
+The cost is memory.  A kernfs_open_node goes from 72 bytes to 128.  One
+whose file has been contended gets another 1024 bytes, and is then kept
+until its kernfs_node is freed.
 
-                   cgroup file          sysfs file
-    1 process      0.5-1.3% slower      2-5% faster
-    2 processes    level                -
-    8 processes    1.34x                -
-    64 processes   3.5x                 3.1x
+This patch (of 2):
 
-("-": not measured.)
+64 processes which open and close the same sysfs file go from 1.15 to 4.87
+million open+close per second, 4.2x.  With 8 processes it is 1.8x.  With a
+read between the open and the close, 2.3x and 1.3x.  One process alone
+does not change measurably.
 
-Opened and closed without the read, the 64-process figures are 5.1x and
-5.9x, and 8 processes on a cgroup file is 2.2x.  At 64 processes no lock
-is at the top of the profile.  What is left is the reference counts of the
-dentry, the kernfs_node and the kernfs_open_node.
+Files with ->release() or ->mmap(), which includes every cgroup file, are
+left for the next patch.  Under contention they measured 1% to 12% slower
+with this patch alone, which is inside the run-to-run scatter of the
+unpatched kernel on those rows.
 
-The cost is memory.  A kernfs_open_node is 128 bytes, was about 80, and
-lives for a second or two after the last close.  A file with ->release()
-or ->mmap() which has been contended gets another 1024 bytes for as long
-as its kernfs_open_node lives.
-
-This patch (of 3):
-
-Every open and every close of a kernfs file takes the hashed node mutex,
-to put the file on the kernfs_open_node's list and take it off again.
-The kernfs_open_node exists for as long as that list is not empty.
+Every open and every close of a kernfs file takes the hashed open file
+mutex, to put the file on the kernfs_open_node's list and take it off
+again.  The kernfs_open_node exists for as long as that list is not empty.
 
 The list is only walked by kernfs_drain_open_files(), and only matters
 there for files which are mmapped or have ->release().  So:
@@ -74,43 +79,9 @@ Once the count reaches zero it stays there.  Whoever dropped the last
 reference clears ->attr.open under the mutex, unless an open found the
 count at zero first and replaced the kernfs_open_node.
 
-64 processes opening and closing one sysfs file went from 1.1 million
-open+close per second to between 5 and 7 million, depending on the test.
-A cgroup file does not change: it has ->release().
-
 Cc: Greg Kroah-Hartman <gregkh@linuxfoundation.org>
 Cc: Tejun Heo <tj@kernel.org>
 Cc: Christian Brauner <brauner@kernel.org>
 Cc: Shakeel Butt <shakeel.butt@linux.dev>
 Cc: Ian Kent <raven@themaw.net>
 Cc: Imran Khan <imran.f.khan@oracle.com>
----
-NOTES FOR ANDREW, not for the changelog
-
-This series replaces the four open-mutex prototype patches.  Drop those
-four and add these three.  Three of the filenames are the same; the
-"split the list of open files into buckets" patch is gone, folded into
-patch 3.
-
-What is tested and what is not:
-
-- Patch 1 is byte for byte the first prototype, which testbot ran as C.
-- Patch 2 is the fourth prototype's cache, moved ahead of the buckets.
-  This combination has not been run.
-- The code after patch 3 is what testbot ran as F, plus two small
-  changes: kernfs_released_one() only calls wake_up_var() when a drain
-  or grow has set ->frozen, and the uncontended path of
-  kernfs_lock_open_bucket() is inline.  Not run with those.
-- All three build at each step, x86_64 defconfig, no warnings.
-- This respin sits on top of "kernfs: fix a race on the count of mmapped
-  files" and has the three checkpatch comments.  No other change.
-- Second respin: rebased onto Fan Wu's "kernfs: recheck of->released
-  after acquiring the active reference".  Patch 3 now sets of->released
-  with WRITE_ONCE(), and its kernfs.h hunk follows the field's new
-  declaration.  Context changes otherwise.
-- Every figure in the changelogs is from the prototypes.
-
-Prototypes two and three are one patch here because the second alone made
-8 processes on a cgroup file 13% to 15% slower.
-
-testbot-openmutex-series.txt is the merge-candidate test plan.
