@@ -1,0 +1,49 @@
+From: Sergey Senozhatsky <senozhatsky@chromium.org>
+Subject: zram: avoid rollback UAF in zcomp_cpu_up_prepare()
+Date: Mon, 30 Nov 2026 13:43:38 +0900
+
+Patch series "zram: fix pCPU stream access vs CPU-hotplug races".
+
+Suren Baghdasaryan ran an internal model on zram and found a couple of
+pre-existing issues with per-CPU stream access in zram.  Both are very low
+risk, related to preemption and CPU-hotplug races, and have existed since
+v6.15.  Because zcomp has been redesigned since v6.15 (split into separate
+R/W streams), these patches do not apply to stable trees as-is, thus
+stable+noautosel tag.
+
+
+This patch (of 2):
+
+A task on CPU1 can grab CPU1's per-CPU compression stream pointer via
+raw_cpu_ptr() and get preempted before taking cstrm->lock.  If CPU1 goes
+offline, the task is migrated to another CPU while still holding its
+pointer to CPU1's cstrm, and zcomp_cpu_dead() destroys that stream under
+its lock.  When CPU1 starts coming back online, the task can resume on
+that other CPU and acquire CPU1's cstrm->lock while zcomp_cpu_up_prepare()
+is still rebuilding CPU1's streams.
+
+Currently zcomp_cpu_up_prepare() sets cstrm->buffer before calling
+zcomp_dstrm_init().  If the resumed writer acquires cstrm->lock, sees
+cstrm->buffer != NULL and starts compressing, and zcomp_dstrm_init() then
+fails, the rollback calls zcomp_cstrm_free() without cstrm->lock, freeing
+->ctx and ->buffer under the active writer.
+
+Splitting zcomp into separate R/W streams widened this window: before
+that, the rollback could only follow a failed ->local_copy allocation in
+zcomp_strm_init().
+
+Move the buffer vzalloc() calls out of zcomp_{c,d}strm_init() (renamed to
+zcomp_{c,d}strm_ctx_init(), paired with zcomp_{c,d}strm_ctx_free()) into
+zcomp_cpu_up_prepare() and zcomp_init().  Because ->buffer and
+->local_copy remain NULL and untouched on the error paths, nothing reads
+->ctx and rollback never races with a resumed writer.
+
+Link: https://lore.kernel.org/20261130045410.68479-1-senozhatsky@chromium.org
+Link: https://patch.msgid.link/20261130045410.68479-2-senozhatsky@chromium.org
+Fixes: 2efa9e9eb4db ("zram: permit preemption with active compression stream")
+Signed-off-by: Sergey Senozhatsky <senozhatsky@chromium.org>
+Cc: Suren Baghdasaryan <surenb@google.com>
+Cc: Brian Geffon <bgeffon@google.com>
+Cc: Minchan Kim <minchan@kernel.org>
+Cc: Richard Chang <richardycc@google.com>
+Cc: <stable+noautosel@kernel.org> # depends on the zram R/W stream split, not in stable trees
