@@ -2,26 +2,27 @@ From: Andrew Morton <akpm@linux-foundation.org>
 Subject: kernfs: make ->getattr() lockless
 Date: Fri, 27 Nov 2026 15:40:00 -0800
 
-stat() on a kernfs file no longer takes a lock in the path walk, but
-kernfs_iop_getattr() still takes kernfs_iattr_rwsem for reading, to
-refresh the inode's mode and owner before generic_fillattr() copies them
-out.
-
-Report the mode and owner from the node instead, as the times and link
-count already are.  kernfs_read_mode_owner() returns them as a set.  The
-rwsem is then taken only to refresh a stale inode, which is rare.
-
 In a 64-CPU guest, 64 processes calling stat() on different cgroup files
-went from 22.6 to 56.3 million calls per second, 88% of what access()
-manages on the same files.  One process alone gained 5%.
+go from 22.6 to 56.3 million calls per second, 88% of what access()
+manages on the same files.  One process alone gains 5%.
 
 It also removes a stall.  A process which calls stat() and then open() on
 the files of 500 cgroups, while a chown() waits behind a preempted holder
 of kernfs_iattr_rwsem, had worst sweeps of more than a second.  Now they
 are 23ms.
 
+After the previous patch, stat() on a kernfs file takes no lock in the
+path walk, but kernfs_iop_getattr() still takes kernfs_iattr_rwsem for
+reading, to refresh the inode's mode and owner before generic_fillattr()
+copies them out.
+
+Report the mode and owner from the node instead, as the times and link
+count already are.  kernfs_read_mode_owner() returns them as a set.  The
+rwsem is then taken only to refresh a stale inode, which is rare.
+
 Detailed results are below this patch's "---".
 
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
 Cc: Greg Kroah-Hartman <gregkh@linuxfoundation.org>
 Cc: Tejun Heo <tj@kernel.org>
 Cc: Christian Brauner <brauner@kernel.org>
@@ -31,7 +32,6 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
 Cc: Al Viro <viro@zeniv.linux.org.uk>
 Cc: Jan Kara <jack@suse.cz>
 ---
-
 DETAILED RESULTS
 
 Setup and tests are those of the previous patch.  "Before" has that
@@ -44,14 +44,18 @@ stat-64-one-cgroup-file                    9.40     10.7
 stat-64-sysfs-files                        17.6     56.2
 stat-64-cgroup-files-selinux               22.3     49.9
 access-64-cgroup-files                     64.1     63.7
+<no, do this as NNx, like the other table>
+<add a legend for each of these, like the other table>
 
 access is the control.
+<what does this mean??>
 
 Convoy, worst sweep in milliseconds, median of three 30-second runs:
 
 Sweep does                               Before    After
 open() only                                  26       21
 stat() then open()                         1139       23
+<NNx>
 
 Correctness: the tests listed under the previous patch were all run with
 this one applied.  The stat() test there is the one for this patch.  Its
@@ -66,13 +70,37 @@ Two things got slightly worse and are not explained.  systemd-cgls took
 0.16ms (0.9%) longer, in 13 of 15 rounds.  64 processes opening and
 closing one cgroup file went from 3% slower than the unpatched kernel to
 5.5%, with overlapping ranges.  This patch does not touch open().
+<are they unexplained?  I thought you had a theory>
 
- fs/kernfs/inode.c |   23 ++++++++++++++++++++---
- 1 file changed, 20 insertions(+), 3 deletions(-)
+ fs/kernfs/inode.c |   37 +++++++++++++++++++++++++++++++------
+ 1 file changed, 31 insertions(+), 6 deletions(-)
 
 --- a/fs/kernfs/inode.c~kernfs-make-getattr-lockless
 +++ a/fs/kernfs/inode.c
-@@ -377,12 +377,30 @@ int kernfs_iop_getattr(const struct mnt_
+@@ -32,11 +32,19 @@ static void kernfs_iattrs_get_times(stru
+ {
+ 	unsigned int seq;
+ 
++	/*
++	 * These reads race with the writers by design: a copy taken while a
++	 * writer was storing is thrown away by the retry.  ->getattr() no
++	 * longer holds kernfs_iattr_rwsem, so they now race with setattr as
++	 * well as with mkdir and rmdir.  KCSAN knows about seqlock read
++	 * sections but has still been seen to report one of these, hence
++	 * data_race().
++	 */
+ 	do {
+ 		seq = read_seqbegin(&attrs->ia_time_lock);
+-		*atime = attrs->ia_atime;
+-		*mtime = attrs->ia_mtime;
+-		*ctime = attrs->ia_ctime;
++		*atime = data_race(attrs->ia_atime);
++		*mtime = data_race(attrs->ia_mtime);
++		*ctime = data_race(attrs->ia_ctime);
+ 	} while (read_seqretry(&attrs->ia_time_lock, seq));
+ }
+ 
+@@ -377,12 +385,30 @@ int kernfs_iop_getattr(const struct mnt_
  	struct kernfs_root *root = kernfs_root(kn);
  	struct kernfs_iattrs *attrs;
  	unsigned int nlink;
@@ -105,7 +133,7 @@ closing one cgroup file went from 3% slower than the unpatched kernel to
  	 * The inode's times and link count are not kept up to date.
  	 * Report them from the node.
  	 */
-@@ -392,7 +410,6 @@ int kernfs_iop_getattr(const struct mnt_
+@@ -392,7 +418,6 @@ int kernfs_iop_getattr(const struct mnt_
  					&stat->ctime);
  	if (kernfs_dir_nlink(kn, &nlink))
  		stat->nlink = nlink;
