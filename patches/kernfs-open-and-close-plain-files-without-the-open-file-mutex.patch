@@ -12,15 +12,19 @@ With this series, in a 64-CPU guest, N processes on one file:
 
                             sysfs file    cgroup file
     open+close
-      1 process             0.96x         0.96x
+      1 process             XXX           XXX
       8 processes           1.7x          2.1x
       64 processes          3.8x          4.2x
     open+read+close
-      1 process             0.99x         0.98x
+      1 process             XXX           XXX
       8 processes           1.3x          1.4x
       64 processes          2.5x          2.6x
 
-One process alone is up to 4% slower.  That is not yet understood.
+XXX: the one-process rows are to be measured.  An earlier version freed
+the kernfs_open_node at the last close, as the kernel does now, and one
+process was 2% slower with it.  With another descriptor holding the file
+open, so that the kernfs_open_node stayed, that version was 6% faster on a
+sysfs file than the kernel is now.  So the kernfs_open_node now stays.
 
 This also takes back what "kernfs: lockless path lookup and stat()" cost
 this case.  That series made 16 or more processes on one file 2% to 5%
@@ -38,17 +42,23 @@ But the list is only walked by kernfs_drain_open_files(), and only matters
 there for files which are mmapped or have ->release().  So:
 
 Patch 1 stops listing the files which have neither.  They open and close
-with an RCU lookup and a reference count.  That is most of sysfs.
+with an RCU lookup and a reference count.  That is most of sysfs.  It also
+keeps the kernfs_open_node when the last file is closed, until the file's
+inode is evicted, so the next open does not have to make one.
 
 Patch 2 does the files which are still listed.  Their lists get spinlocks,
 which are split when contended, and ->release() is called with no lock.
 Only a drain, which runs when a node is removed, still takes the mutex.
 
-The cost is memory.  A kernfs_open_node goes from 72 bytes to 128.  One
-whose file has been contended also gets an array of up to 16 buckets, a
-separate allocation of one cacheline per bucket, so up to 1024 bytes.
-Both are then kept for as long as the file's inode is cached.
+The cost is memory.  A file used to have a kernfs_open_node, of 72 bytes,
+only while it was open.  Now every file which has been opened has one, of
+128 bytes, for as long as its inode is cached.  That inode is there
+because of the same open, with its dentry: the dentry is 192 bytes and
+the inode is larger.  The kernfs_open_node is freed when they are.
 
+One whose file has been contended also gets an array of up to 16 buckets,
+a separate allocation of one cacheline per bucket, so up to 1024 bytes.
+It is kept for as long.
 
 This patch (of 2):
 
@@ -69,18 +79,34 @@ again.  The kernfs_open_node exists for as long as that list is not empty.
 The list is only walked by kernfs_drain_open_files(), and only matters
 there for files which are mmapped or have ->release().  So:
 
-- Give the kernfs_open_node a reference count, one reference per open
-  file, in place of "the list is not empty".
+- Give the kernfs_open_node a reference count: one reference per open
+  file, and one which it holds on itself.  So it stays when the last file
+  is closed, and the next open finds it.
 
 - List only the files of nodes which have ->release() or ->mmap().
 
 - Opening any other file is an RCU lookup and refcount_inc_not_zero().
-  Closing it is refcount_dec_and_test().  The mutex is taken only to
-  create or free the kernfs_open_node.
+  Closing it is refcount_dec().  The mutex is taken only to create the
+  kernfs_open_node, the first time the file is opened.
 
-Once the count reaches zero it stays there.  Whoever dropped the last
-reference clears ->attr.open under the mutex, unless an open found the
-count at zero first and replaced the kernfs_open_node.
+- Free the kernfs_open_node when the file's inode is evicted: when memory
+  reclaim, or the removal of the file, takes its dentry.  A kernfs_node
+  can have an inode in each of several superblocks, so eviction frees the
+  kernfs_open_node only if its own reference is the last.  It only tries
+  for the mutex, because it can run in memory reclaim and an open can
+  allocate with the mutex held.  If the mutex is busy the
+  kernfs_open_node stays until the next eviction of an inode of the file,
+  or until the kernfs_node is freed.
+
+Changes of behaviour:
+
+- A file which has been opened keeps its kernfs_open_node after it is
+  closed.  That is 72 bytes with this patch and 128 with the next, for as
+  long as the file's inode is cached.
+
+- kernfs_notify() on a file which has been opened, and is now closed,
+  finds that kernfs_open_node.  It increments the event count and wakes
+  an empty wait queue, where it used to do neither.
 
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
 Cc: Greg Kroah-Hartman <gregkh@linuxfoundation.org>
@@ -90,9 +116,23 @@ Cc: Shakeel Butt <shakeel.butt@linux.dev>
 Cc: Ian Kent <raven@themaw.net>
 Cc: Imran Khan <imran.f.khan@oracle.com>
 
- fs/kernfs/file.c |  117 +++++++++++++++++++++++++++++++++++----------
- 1 file changed, 93 insertions(+), 24 deletions(-)
+ fs/kernfs/dir.c             |    2 
+ fs/kernfs/file.c            |  177 +++++++++++++++++++++++++++-------
+ fs/kernfs/inode.c           |    2 
+ fs/kernfs/kernfs-internal.h |    2 
+ 4 files changed, 150 insertions(+), 33 deletions(-)
 
+--- a/fs/kernfs/dir.c~kernfs-open-and-close-plain-files-without-the-open-file-mutex
++++ a/fs/kernfs/dir.c
+@@ -613,6 +613,8 @@ void kernfs_put(struct kernfs_node *kn)
+ 
+ 	if (kernfs_type(kn) == KERNFS_LINK)
+ 		kernfs_put(kn->symlink.target_kn);
++	else if (kernfs_type(kn) == KERNFS_FILE)
++		kernfs_free_open_node(kn);
+ 
+ 	if (kn->iattr)
+ 		simple_xattrs_free(&root->xa_cache, &kn->iattr->xattrs, NULL);
 --- a/fs/kernfs/file.c~kernfs-open-and-close-plain-files-without-the-open-file-mutex
 +++ a/fs/kernfs/file.c
 @@ -11,6 +11,7 @@
@@ -103,14 +143,18 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
  #include <linux/pagemap.h>
  #include <linux/sched/mm.h>
  #include <linux/fsnotify.h>
-@@ -18,8 +19,18 @@
+@@ -18,8 +19,22 @@
  
  #include "kernfs-internal.h"
  
 +/*
-+ * A kernfs_open_node is kept alive by @ref: one reference for each open
-+ * file of the node.  When @ref reaches zero it never rises again, and the
-+ * node's ->attr.open is cleared or replaced under the open file mutex.
++ * A kernfs_open_node is made when its file is first opened.  @ref counts
++ * one reference for each open file and one which the kernfs_open_node holds
++ * on itself, so it stays when the last file is closed and the next open
++ * finds it there.  kernfs_evict_open_node() frees it when the file's inode
++ * is evicted.
++ *
++ * ->attr.open is set and cleared under the open file mutex.
 + *
 + * @files only holds the files which kernfs_drain_open_files() may have to
 + * act on: those of nodes with ->release() or ->mmap().  Other files are not
@@ -122,7 +166,7 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
  	atomic_t		event;
  	wait_queue_head_t	poll;
  	struct list_head	files; /* goes through kernfs_open_file.list */
-@@ -60,8 +71,11 @@ static inline struct mutex *kernfs_open_
+@@ -60,8 +75,11 @@ static inline struct mutex *kernfs_open_
   */
  static struct kernfs_open_node *of_on(struct kernfs_open_file *of)
  {
@@ -130,13 +174,13 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
 -					 !list_empty(&of->list));
 +	/*
 +	 * @of holds a reference on the kernfs_open_node, and ->attr.open
-+	 * only changes once there are none.
++	 * is only cleared once no file has one.
 +	 */
 +	return rcu_dereference_protected(of->kn->attr.open, true);
  }
  
  /* Get active reference to kernfs node for an open file */
-@@ -515,13 +529,20 @@ out_unlock:
+@@ -515,13 +533,20 @@ out_unlock:
  	return rc;
  }
  
@@ -153,12 +197,12 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
   *
   *	If @kn->attr.open exists, increment its reference count; otherwise,
 - *	create one.  @of is chained to the files list.
-+ *	create one.  @of is chained to the files list if @kn has ->release()
-+ *	or ->mmap().
++ *	create one, which holds a reference on itself.  @of is chained to the
++ *	files list if @kn has ->release() or ->mmap().
   *
   *	Locking:
   *	Kernel thread context (may sleep).
-@@ -533,9 +554,26 @@ static int kernfs_get_open_node(struct k
+@@ -533,19 +558,34 @@ static int kernfs_get_open_node(struct k
  				struct kernfs_open_file *of)
  {
  	struct kernfs_open_node *on, *new_on = NULL;
@@ -166,10 +210,13 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
  	struct mutex *mutex;
  
  	/*
-+	 * The common case: the node is already open and @of need not be
-+	 * listed.  Take a reference and be done, with no mutex.  A
-+	 * kernfs_open_node whose last reference has gone is on its way out;
-+	 * the slow path replaces it.
+-	 * Peek without the mutex: if nothing has this open, we will need a
+-	 * node and can allocate before taking a mutex shared by every node
+-	 * hashing to it.
++	 * The common case: the node has been opened before and @of need not
++	 * be listed.  Take a reference and be done, with no mutex.  If the
++	 * count is zero, kernfs_evict_open_node() is freeing this one and
++	 * the slow path makes another.
 +	 */
 +	if (!listed) {
 +		rcu_read_lock();
@@ -182,27 +229,23 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
 +	}
 +
 +	/*
- 	 * Peek without the mutex: if nothing has this open, we will need a
- 	 * node and can allocate before taking a mutex shared by every node
- 	 * hashing to it.
-@@ -546,6 +584,13 @@ static int kernfs_get_open_node(struct k
++	 * Peek without the mutex: if there is none, we will need one and can
++	 * allocate before taking a mutex shared by every node hashing to it.
+ 	 */
+ 	if (!rcu_access_pointer(kn->attr.open))
+ 		new_on = kzalloc_obj(*new_on);
+ 
  	mutex = kernfs_open_file_mutex_lock(kn);
  	on = kernfs_deref_open_node_locked(kn);
- 
-+	/*
-+	 * Its last reference has been dropped and whoever dropped it is
-+	 * waiting for this mutex to free it.  It has no files.  Replace it.
-+	 */
-+	if (on && !refcount_inc_not_zero(&on->ref))
-+		on = NULL;
-+
+-
  	if (!on) {
  		/* not there, initialize a new one */
  		on = new_on;
-@@ -558,15 +603,18 @@ static int kernfs_get_open_node(struct k
+@@ -558,15 +598,25 @@ static int kernfs_get_open_node(struct k
  				return -ENOMEM;
  			}
  		}
++		/* Its reference on itself. */
 +		refcount_set(&on->ref, 1);
  		atomic_set(&on->event, 1);
  		init_waitqueue_head(&on->poll);
@@ -213,6 +256,12 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
 -	list_add_tail(&of->list, &on->files);
 -	if (kn->flags & KERNFS_HAS_RELEASE)
 -		on->nr_to_release++;
++	/*
++	 * Not zero: kernfs_evict_open_node() takes the last reference and
++	 * clears ->attr.open in one hold of the mutex.
++	 */
++	refcount_inc(&on->ref);
++
 +	if (listed) {
 +		list_add_tail(&of->list, &on->files);
 +		if (kn->flags & KERNFS_HAS_RELEASE)
@@ -221,7 +270,7 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
  
  	mutex_unlock(mutex);
  	kfree(new_on);
-@@ -580,9 +628,9 @@ static int kernfs_get_open_node(struct k
+@@ -580,9 +630,9 @@ static int kernfs_get_open_node(struct k
   *	@of: associated kernfs_open_file
   *	@open_failed: ->open() failed, cancel ->release()
   *
@@ -229,12 +278,12 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
 - *	associated open files becomes empty, disassociate and free
 - *	kernfs_open_node.
 + *	Unlink @of from list of @kn's associated open files, if it is on it,
-+ *	and drop its reference on the kernfs_open_node.  If that was the last
-+ *	one, disassociate and free the kernfs_open_node.
++ *	and drop its reference on the kernfs_open_node.  That is never the
++ *	last one: the kernfs_open_node stays until kernfs_evict_open_node().
   *
   *	LOCKING:
   *	None.
-@@ -591,29 +639,49 @@ static void kernfs_unlink_open_file(stru
+@@ -591,32 +641,31 @@ static void kernfs_unlink_open_file(stru
  				    struct kernfs_open_file *of,
  				    bool open_failed)
  {
@@ -243,6 +292,10 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
  	struct mutex *mutex;
  
 -	mutex = kernfs_open_file_mutex_lock(kn);
+-
+-	on = kernfs_deref_open_node_locked(kn);
+-	if (!on) {
+-		mutex_unlock(mutex);
 +	/*
 +	 * Listed or not?  @of->list is only empty if @of was never listed.
 +	 * The open or close of a neighbour on the list can be writing
@@ -250,22 +303,7 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
 +	 */
 +	if (data_race(list_empty(&of->list))) {
 +		/* Not listed: nothing to undo but the reference. */
-+		if (!refcount_dec_and_test(&on->ref))
-+			return;
- 
--	on = kernfs_deref_open_node_locked(kn);
--	if (!on) {
-+		/*
-+		 * That was the last reference.  An open may have seen that
-+		 * and replaced @on already, so only clear ->attr.open if it
-+		 * is still @on.  The mutex is taken either way, because
-+		 * anyone who found @on under it may still be using it.
-+		 */
-+		mutex = kernfs_open_file_mutex_lock(kn);
-+		if (rcu_access_pointer(kn->attr.open) == on)
-+			rcu_assign_pointer(kn->attr.open, NULL);
- 		mutex_unlock(mutex);
-+		kfree_rcu(on, rcu_head);
++		refcount_dec(&on->ref);
  		return;
  	}
  
@@ -282,6 +320,9 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
 +	mutex = kernfs_open_file_mutex_lock(kn);
  
 -	if (list_empty(&on->files)) {
+-		rcu_assign_pointer(kn->attr.open, NULL);
+-		kfree_rcu(on, rcu_head);
+-	}
 +	if (kn->flags & KERNFS_HAS_RELEASE) {
 +		WARN_ON_ONCE(of->released == open_failed);
 +		if (open_failed)
@@ -290,16 +331,11 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
 +	if (of->mmapped)
 +		atomic_dec(&on->nr_mmapped);
 +	list_del_init(&of->list);
-+
-+	/*
-+	 * @on cannot have been replaced: that is only done, under this
-+	 * mutex, once the reference count is zero.
-+	 */
-+	if (refcount_dec_and_test(&on->ref)) {
- 		rcu_assign_pointer(kn->attr.open, NULL);
- 		kfree_rcu(on, rcu_head);
- 	}
-@@ -655,6 +723,7 @@ static int kernfs_fop_open(struct inode
++	refcount_dec(&on->ref);
+ 
+ 	mutex_unlock(mutex);
+ }
+@@ -655,6 +704,7 @@ static int kernfs_fop_open(struct inode
  	of = kzalloc_obj(struct kernfs_open_file);
  	if (!of)
  		goto err_out;
@@ -307,4 +343,94 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
  
  	/*
  	 * The following is done to give a different lockdep key to
+@@ -852,6 +902,67 @@ void kernfs_drain_open_files(struct kern
+ 	mutex_unlock(mutex);
+ }
+ 
++/**
++ * kernfs_evict_open_node - free a kernfs_open_node which has no files
++ * @kn: the file whose inode is being evicted
++ *
++ * A kernfs_open_node stays when its last file is closed, so that the next
++ * open need not make one.  It need not stay for longer than the file's
++ * inode does.  That is evicted when memory reclaim, or the removal of @kn,
++ * takes its dentry, and nothing has @kn open through it by then.
++ *
++ * @kn can have an inode in each of several superblocks, so it can still be
++ * open through another one.  Free the kernfs_open_node only if its
++ * reference on itself is the last.  An open which comes later finds the
++ * count at zero, or ->attr.open clear, and makes a new one.
++ *
++ * This can be called from memory reclaim, and kernfs_get_open_node() can
++ * allocate memory with the open file mutex held.  So only try for the
++ * mutex.  If it is busy the kernfs_open_node stays, until an inode of @kn
++ * is next evicted or until kernfs_free_open_node().
++ */
++void kernfs_evict_open_node(struct kernfs_node *kn)
++{
++	struct kernfs_open_node *on;
++	struct mutex *mutex;
++
++	/* Most files have none.  Leave the mutex alone for them. */
++	if (!rcu_access_pointer(kn->attr.open))
++		return;
++
++	mutex = kernfs_open_file_mutex_ptr(kn);
++	if (!mutex_trylock(mutex))
++		return;
++
++	on = kernfs_deref_open_node_locked(kn);
++	if (on && refcount_dec_if_one(&on->ref))
++		RCU_INIT_POINTER(kn->attr.open, NULL);
++	else
++		on = NULL;
++	mutex_unlock(mutex);
++
++	if (on)
++		kfree_rcu(on, rcu_head);
++}
++
++/*
++ * @kn is being freed.  If no eviction of an inode has freed its
++ * kernfs_open_node, that is still there, holding the last reference on
++ * itself.
++ */
++void kernfs_free_open_node(struct kernfs_node *kn)
++{
++	struct kernfs_open_node *on;
++
++	on = rcu_dereference_protected(kn->attr.open, true);
++	if (!on)
++		return;
++
++	WARN_ON_ONCE(refcount_read(&on->ref) != 1);
++	RCU_INIT_POINTER(kn->attr.open, NULL);
++	kfree_rcu(on, rcu_head);
++}
++
+ /*
+  * Kernfs attribute files are pollable.  The idea is that you read
+  * the content and then you use 'poll' or 'select' to wait for
+--- a/fs/kernfs/inode.c~kernfs-open-and-close-plain-files-without-the-open-file-mutex
++++ a/fs/kernfs/inode.c
+@@ -505,6 +505,8 @@ void kernfs_evict_inode(struct inode *in
+ 
+ 	truncate_inode_pages_final(&inode->i_data);
+ 	clear_inode(inode);
++	if (kernfs_type(kn) == KERNFS_FILE)
++		kernfs_evict_open_node(kn);
+ 	kernfs_put(kn);
+ }
+ 
+--- a/fs/kernfs/kernfs-internal.h~kernfs-open-and-close-plain-files-without-the-open-file-mutex
++++ a/fs/kernfs/kernfs-internal.h
+@@ -224,6 +224,8 @@ extern const struct file_operations kern
+ 
+ bool kernfs_should_drain_open_files(struct kernfs_node *kn);
+ void kernfs_drain_open_files(struct kernfs_node *kn);
++void kernfs_evict_open_node(struct kernfs_node *kn);
++void kernfs_free_open_node(struct kernfs_node *kn);
+ 
+ /*
+  * symlink.c
 _

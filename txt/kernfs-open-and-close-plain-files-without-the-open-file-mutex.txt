@@ -12,15 +12,19 @@ With this series, in a 64-CPU guest, N processes on one file:
 
                             sysfs file    cgroup file
     open+close
-      1 process             0.96x         0.96x
+      1 process             XXX           XXX
       8 processes           1.7x          2.1x
       64 processes          3.8x          4.2x
     open+read+close
-      1 process             0.99x         0.98x
+      1 process             XXX           XXX
       8 processes           1.3x          1.4x
       64 processes          2.5x          2.6x
 
-One process alone is up to 4% slower.  That is not yet understood.
+XXX: the one-process rows are to be measured.  An earlier version freed
+the kernfs_open_node at the last close, as the kernel does now, and one
+process was 2% slower with it.  With another descriptor holding the file
+open, so that the kernfs_open_node stayed, that version was 6% faster on a
+sysfs file than the kernel is now.  So the kernfs_open_node now stays.
 
 This also takes back what "kernfs: lockless path lookup and stat()" cost
 this case.  That series made 16 or more processes on one file 2% to 5%
@@ -38,16 +42,23 @@ But the list is only walked by kernfs_drain_open_files(), and only matters
 there for files which are mmapped or have ->release().  So:
 
 Patch 1 stops listing the files which have neither.  They open and close
-with an RCU lookup and a reference count.  That is most of sysfs.
+with an RCU lookup and a reference count.  That is most of sysfs.  It also
+keeps the kernfs_open_node when the last file is closed, until the file's
+inode is evicted, so the next open does not have to make one.
 
 Patch 2 does the files which are still listed.  Their lists get spinlocks,
 which are split when contended, and ->release() is called with no lock.
 Only a drain, which runs when a node is removed, still takes the mutex.
 
-The cost is memory.  A kernfs_open_node goes from 72 bytes to 128.  One
-whose file has been contended also gets an array of up to 16 buckets, a
-separate allocation of one cacheline per bucket, so up to 1024 bytes.
-Both are then kept for as long as the file's inode is cached.
+The cost is memory.  A file used to have a kernfs_open_node, of 72 bytes,
+only while it was open.  Now every file which has been opened has one, of
+128 bytes, for as long as its inode is cached.  That inode is there
+because of the same open, with its dentry: the dentry is 192 bytes and
+the inode is larger.  The kernfs_open_node is freed when they are.
+
+One whose file has been contended also gets an array of up to 16 buckets,
+a separate allocation of one cacheline per bucket, so up to 1024 bytes.
+It is kept for as long.
 
 This patch (of 2):
 
@@ -68,18 +79,34 @@ again.  The kernfs_open_node exists for as long as that list is not empty.
 The list is only walked by kernfs_drain_open_files(), and only matters
 there for files which are mmapped or have ->release().  So:
 
-- Give the kernfs_open_node a reference count, one reference per open
-  file, in place of "the list is not empty".
+- Give the kernfs_open_node a reference count: one reference per open
+  file, and one which it holds on itself.  So it stays when the last file
+  is closed, and the next open finds it.
 
 - List only the files of nodes which have ->release() or ->mmap().
 
 - Opening any other file is an RCU lookup and refcount_inc_not_zero().
-  Closing it is refcount_dec_and_test().  The mutex is taken only to
-  create or free the kernfs_open_node.
+  Closing it is refcount_dec().  The mutex is taken only to create the
+  kernfs_open_node, the first time the file is opened.
 
-Once the count reaches zero it stays there.  Whoever dropped the last
-reference clears ->attr.open under the mutex, unless an open found the
-count at zero first and replaced the kernfs_open_node.
+- Free the kernfs_open_node when the file's inode is evicted: when memory
+  reclaim, or the removal of the file, takes its dentry.  A kernfs_node
+  can have an inode in each of several superblocks, so eviction frees the
+  kernfs_open_node only if its own reference is the last.  It only tries
+  for the mutex, because it can run in memory reclaim and an open can
+  allocate with the mutex held.  If the mutex is busy the
+  kernfs_open_node stays until the next eviction of an inode of the file,
+  or until the kernfs_node is freed.
+
+Changes of behaviour:
+
+- A file which has been opened keeps its kernfs_open_node after it is
+  closed.  That is 72 bytes with this patch and 128 with the next, for as
+  long as the file's inode is cached.
+
+- kernfs_notify() on a file which has been opened, and is now closed,
+  finds that kernfs_open_node.  It increments the event count and wakes
+  an empty wait queue, where it used to do neither.
 
 Cc: Greg Kroah-Hartman <gregkh@linuxfoundation.org>
 Cc: Tejun Heo <tj@kernel.org>
