@@ -10,6 +10,21 @@ processes and 1.2 million with 96.  The same files by their /sys/devices
 paths manage 57.6 million.  One process alone is half as fast through the
 symlink as around it.
 
+These are the paths which people have reported.  Imran Khan's case was a
+384-CPU machine with 200 processes opening
+/sys/class/infiniband/<dev>/ports/1/gids/<n>, and kernfs_iop_get_link() is
+in his profiles, taking kernfs_rwsem on every open [1].  Ubuntu backported
+eleven kernfs commits to its 5.15 kernel for tasks hung under that load,
+and names /sys/class/net/<dev>/statistics/* as another way to get there
+[2].
+
+They are also the paths which monitoring reads all day.  node_exporter
+reads 13 files through each CPU's "cpufreq" symlink and 26 through each
+/sys/class/net symlink on every scrape.  libuv opens
+/sys/devices/system/cpu/cpuN/cpufreq/scaling_max_freq for every CPU.
+Every process which lists RDMA devices reads through
+/sys/class/infiniband/<dev>.
+
 kernfs_iop_get_link() refuses RCU walk.  The walk then takes references on
 the dentries of the rest of the path, and the processes fight over the
 d_lock of every directory they share.  kernfs_iop_get_link() itself
@@ -24,6 +39,14 @@ Compute it once and keep it on the node:
   pinned with a reference count for as long as a path walk uses it.
   ->get_link() takes that reference in RCU walk too, and hands it to the
   delayed_call.
+
+- readlink() takes no reference.  The count is one cacheline for every
+  reader of a symlink: with it, 96 processes calling readlink() on one
+  symlink managed 8.55 million calls per second, against 12.49 million
+  without this patch.  A new ->readlink() copies the body to userspace
+  inside the RCU read section, with copy_to_user_nofault().  When the
+  user's page has to be faulted in, or the body is absent or stale, it
+  goes by way of ->get_link() as the VFS would have.
 
 - kernfs_root->symlink_gen is advanced by every rename.  A body
   remembers its value from when it was computed, and is stale when they
@@ -46,6 +69,8 @@ Not addressed: the first walk through a symlink's inode still leaves RCU
 walk, to update its atime.  On a read-only mount that update fails and
 every walk leaves RCU walk for it.
 
+Link: https://lore.kernel.org/20220410023719.1752460-1-imran.f.khan@oracle.com [1]
+Link: https://bugs.launchpad.net/ubuntu/+source/linux/+bug/2125142 [2]
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
 Cc: Greg Kroah-Hartman <gregkh@linuxfoundation.org>
 Cc: Tejun Heo <tj@kernel.org>
@@ -55,12 +80,12 @@ Cc: Shakeel Butt <shakeel.butt@linux.dev>
 Cc: Ian Kent <raven@themaw.net>
 Cc: Imran Khan <imran.f.khan@oracle.com>
 
- fs/kernfs/dir.c             |   11 ++-
- fs/kernfs/file.c            |    4 +
- fs/kernfs/kernfs-internal.h |   11 ++-
- fs/kernfs/symlink.c         |  122 +++++++++++++++++++++++++++++++---
- include/linux/kernfs.h      |    4 +
- 5 files changed, 141 insertions(+), 11 deletions(-)
+ fs/kernfs/dir.c             |   11 +-
+ fs/kernfs/file.c            |    4 
+ fs/kernfs/kernfs-internal.h |   11 +-
+ fs/kernfs/symlink.c         |  176 ++++++++++++++++++++++++++++++++--
+ include/linux/kernfs.h      |    4 
+ 5 files changed, 195 insertions(+), 11 deletions(-)
 
 --- a/fs/kernfs/dir.c~kernfs-cache-symlink-bodies-and-follow-symlinks-in-rcu-walk
 +++ a/fs/kernfs/dir.c
@@ -134,12 +159,13 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
   * kernfs locks
 --- a/fs/kernfs/symlink.c~kernfs-cache-symlink-bodies-and-follow-symlinks-in-rcu-walk
 +++ a/fs/kernfs/symlink.c
-@@ -10,9 +10,96 @@
+@@ -10,9 +10,102 @@
  #include <linux/fs.h>
  #include <linux/gfp.h>
  #include <linux/namei.h>
 +#include <linux/refcount.h>
 +#include <linux/slab.h>
++#include <linux/uaccess.h>
  
  #include "kernfs-internal.h"
  
@@ -156,11 +182,15 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
 + *
 + * A body is found with RCU and held with @ref.  The node has one reference
 + * until the body is replaced or the node is freed.  Each path walk which is
-+ * using the body has one, dropped by its delayed_call.
++ * using the body has one, dropped by its delayed_call.  readlink() takes
++ * none: see kernfs_iop_readlink().
++ *
++ * @len is the length of @path, without its NUL.
 + */
 +struct kernfs_link_body {
 +	struct rcu_head		rcu;
 +	refcount_t		ref;
++	unsigned int		len;
 +	unsigned long		gen;
 +	char			path[];
 +};
@@ -215,6 +245,7 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
 +
 +	/* One for @kn, one for the caller. */
 +	refcount_set(&body->ref, 2);
++	body->len = len;
 +	body->gen = gen;
 +	memcpy(body->path, path, len + 1);
 +
@@ -231,7 +262,7 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
  /**
   * kernfs_create_link - create a symlink
   * @parent: directory to create the symlink in
-@@ -120,7 +207,7 @@ static int kernfs_get_target_path(struct
+@@ -120,7 +213,7 @@ static int kernfs_get_target_path(struct
  	return 0;
  }
  
@@ -240,7 +271,7 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
  {
  	struct kernfs_node *kn = inode->i_private;
  	struct kernfs_node *parent;
-@@ -129,6 +216,7 @@ static int kernfs_getlink(struct inode *
+@@ -129,6 +222,7 @@ static int kernfs_getlink(struct inode *
  	int error;
  
  	down_read(&root->kernfs_rwsem);
@@ -248,7 +279,7 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
  	parent = kernfs_parent(kn);
  	error = kernfs_get_target_path(parent, target, path);
  	up_read(&root->kernfs_rwsem);
-@@ -140,21 +228,39 @@ static const char *kernfs_iop_get_link(s
+@@ -140,25 +234,91 @@ static const char *kernfs_iop_get_link(s
  				       struct inode *inode,
  				       struct delayed_call *done)
  {
@@ -292,9 +323,61 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
 +	kfree(path);
 +	set_delayed_call(done, kernfs_put_link, body);
 +	return body->path;
++}
++
++/**
++ * kernfs_iop_readlink - readlink() of a kernfs symlink
++ * @dentry: the symlink
++ * @buffer: where userspace wants the body
++ * @buflen: the size of @buffer
++ *
++ * Left to the VFS, readlink() calls ->get_link() and takes a reference on
++ * the body: one counter, written by every CPU which reads the same symlink.
++ * A path walk needs that reference because it uses the body after it has
++ * left RCU.  readlink() only copies the body, so copy it inside the RCU
++ * read section, with no reference.
++ *
++ * Nothing in that section may sleep, so the copy is one which fails where
++ * it would have to fault a page of @buffer in.  When it fails, or the body
++ * is absent or stale, do what the VFS would have done.  That faults the
++ * page in, so the next call gets through.
++ *
++ * Return: the number of bytes copied, or a negative errno.
++ */
++static int kernfs_iop_readlink(struct dentry *dentry, char __user *buffer,
++			       int buflen)
++{
++	struct inode *inode = d_inode(dentry);
++	struct kernfs_node *kn = inode->i_private;
++	struct kernfs_link_body *body;
++	DEFINE_DELAYED_CALL(done);
++	const char *link;
++	int res;
++
++	scoped_guard(rcu) {
++		body = rcu_dereference(kn->symlink.body);
++		if (body &&
++		    body->gen == READ_ONCE(kernfs_root(kn)->symlink_gen)) {
++			res = min_t(unsigned int, body->len, buflen);
++			if (!copy_to_user_nofault(buffer, body->path, res))
++				return res;
++		}
++	}
++
++	link = kernfs_iop_get_link(dentry, inode, &done);
++	if (IS_ERR(link))
++		return PTR_ERR(link);
++	res = readlink_copy(buffer, buflen, link, strlen(link));
++	do_delayed_call(&done);
++	return res;
  }
  
  const struct inode_operations kernfs_symlink_iops = {
+ 	.listxattr	= kernfs_iop_listxattr,
++	.readlink	= kernfs_iop_readlink,
+ 	.get_link	= kernfs_iop_get_link,
+ 	.setattr	= kernfs_iop_setattr,
+ 	.getattr	= kernfs_iop_getattr,
 --- a/include/linux/kernfs.h~kernfs-cache-symlink-bodies-and-follow-symlinks-in-rcu-walk
 +++ a/include/linux/kernfs.h
 @@ -176,8 +176,12 @@ struct kernfs_elem_dir {
