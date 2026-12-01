@@ -2,9 +2,10 @@ From: Andrew Morton <akpm@linux-foundation.org>
 Subject: kernfs: open and close files with ->release() without the open file mutex
 Date: Sun, 29 Nov 2026 12:47:00 -0800
 
-64 processes which open and close the same cgroup file go from 1.0 to 4.5
-million open+close per second, 4.6x.  With 8 processes it is 2.2x.  With a
-read between the open and the close, 2.6x and 1.4x.
+64 processes which open and close the same cgroup file do 4.2x as many
+open+close per second.  With 8 processes it is 2.1x.  With a read between
+the open and the close, 2.6x and 1.4x.  One process alone is 2% to 4%
+slower.
 
 Also, ->release() is no longer called under the open file mutex.  That
 mutex is shared by every file which hashes to it, so a ->release() which
@@ -73,10 +74,10 @@ Cc: Ian Kent <raven@themaw.net>
 Cc: Imran Khan <imran.f.khan@oracle.com>
 
  fs/kernfs/dir.c             |    2 
- fs/kernfs/file.c            |  503 ++++++++++++++++++++++++++--------
+ fs/kernfs/file.c            |  508 ++++++++++++++++++++++++++--------
  fs/kernfs/kernfs-internal.h |    1 
  include/linux/kernfs.h      |    1 
- 4 files changed, 398 insertions(+), 109 deletions(-)
+ 4 files changed, 401 insertions(+), 111 deletions(-)
 
 --- a/fs/kernfs/dir.c~kernfs-open-and-close-files-with-release-without-the-open-file-mutex
 +++ a/fs/kernfs/dir.c
@@ -487,20 +488,28 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
   *
   *	LOCKING:
   *	None.
-@@ -640,48 +893,46 @@ static void kernfs_unlink_open_file(stru
+@@ -640,53 +893,52 @@ static void kernfs_unlink_open_file(stru
  				    bool open_failed)
  {
  	struct kernfs_open_node *on = of_on(of);
 -	struct mutex *mutex;
--
--	if (list_empty(&of->list)) {
--		/* Not listed: nothing to undo but the reference. */
--		if (!refcount_dec_and_test(&on->ref))
--			return;
 +	struct kernfs_open_bucket *b;
 +	bool release = false;
 +	bool grow = false;
  
+ 	/*
+ 	 * Listed or not?  @of->list is only empty if @of was never listed.
+-	 * The open or close of a neighbour on the list can be writing
+-	 * @of->list at this moment, but that never makes it look empty.
++	 * A grow, or the open or close of a neighbour on the list, can be
++	 * writing @of->list at this moment, but none of them makes it look
++	 * empty.
+ 	 */
+-	if (data_race(list_empty(&of->list))) {
+-		/* Not listed: nothing to undo but the reference. */
+-		if (!refcount_dec_and_test(&on->ref))
+-			return;
+-
 -		/*
 -		 * That was the last reference.  An open may have seen that
 -		 * and replaced @on already, so only clear ->attr.open if it
@@ -514,7 +523,7 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
 -		kfree_rcu(on, rcu_head);
 -		return;
 -	}
-+	if (list_empty(&of->list))
++	if (data_race(list_empty(&of->list)))
 +		goto put;
  
 -	mutex = kernfs_open_file_mutex_lock(kn);
@@ -565,7 +574,7 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
  }
  
  static int kernfs_fop_open(struct inode *inode, struct file *file)
-@@ -820,44 +1071,11 @@ err_out:
+@@ -825,44 +1077,11 @@ err_out:
  	return error;
  }
  
@@ -610,7 +619,7 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
  	kernfs_unlink_open_file(kn, of, false);
  	seq_release(inode, filp);
  	kfree(of->prealloc_buf);
-@@ -880,40 +1098,107 @@ bool kernfs_should_drain_open_files(stru
+@@ -885,40 +1104,107 @@ bool kernfs_should_drain_open_files(stru
  
  	rcu_read_lock();
  	on = rcu_dereference(kn->attr.open);
