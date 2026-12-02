@@ -1,0 +1,111 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: mm/mremap: ask the pre-content handler only when a mapping grows
+Date: Tue, 01 Dec 2026 21:07:42 -0800
+
+An mremap() which shrinks a range, or which leaves its size unchanged, can
+send FAN_PRE_ACCESS for file pages which are not being mapped.  The
+handler may fill them for nothing.  If it denies them, mremap() fails
+with the handler's error and unmaps nothing.  Such a call succeeded before
+do_mremap() consulted the handler.
+
+This happens when the range covers more than one VMA.  Take a watched
+file which is mapped for one page at addr, with other mappings after it.
+mremap(addr, 10 pages, 5 pages, 0) only unmaps the last five pages, but
+the handler is asked about four pages of the file, from offset 4096.
+mremap(addr, 5 pages, 5 pages, 0) does nothing, and asks the same.
+
+do_mremap() asks whenever new_len reaches beyond the end of the VMA at
+addr.  check_prep_vma() does not check a range against that VMA when
+nothing new will be mapped, so new_len can reach beyond it in these two
+cases.
+
+Ask only when the mapping grows.  check_prep_vma() has then checked that
+old_len ends within the VMA, so the pages beyond the VMA's end are the
+ones which become mapped.
+
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Jan Kara <jack@suse.cz>
+Cc: Amir Goldstein <amir73il@gmail.com>
+Cc: Matt Bobrowski <matt@bobrowski.net>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Michal Hocko <mhocko@suse.com>
+Cc: Lorenzo Stoakes <ljs@kernel.org>
+Cc: Josef Bacik <josef@toxicpanda.com>
+---
+Testing: not booted or run.  The same one-line change was compiled
+during the review (mm/mremap.o, W=1, x86_64 defconfig,
+FANOTIFY_ACCESS_PERMISSIONS on and off); nothing was built again for this
+file.  The stray event is from reading the code and has not been seen on a
+running kernel.
+
+Before merging:
+
+- Fix for mm-prevent-pre-content-bypass-through-mremap-and-
+  remap_file_pages.patch, to be folded into it.  Its changelog needs no
+  change: "Notify the handler about the newly exposed range before
+  mremap() growth" is now what the code does.
+- The diff is against mm/mremap.c as that patch leaves it.  It also
+  applies to mm-new 1a7610248a38, with an offset.
+
+FOR THE TESTING CHAT
+
+Stage: one-line fix to a queued patch.  Two boots, about ten minutes.
+
+Kernels, same config, x86-64 guest, CONFIG_FANOTIFY_ACCESS_PERMISSIONS=y:
+
+  A  mm-new with mm-prevent-pre-content-bypass-through-mremap-and-
+     remap_file_pages.patch and without this patch.  This is the control.
+  B  A plus this patch.
+
+Setup, as for the tests of that patch: an ext4 file F of 8 pages, each
+page filled with its own byte, written before F is marked.  A root
+watcher opens a FAN_CLASS_PRE_CONTENT group and marks F with
+FAN_PRE_ACCESS before the test process opens it.  The watcher logs the
+offset and length of every event, allows an event which lies wholly
+within page 0 and denies every other one.
+
+The test process, for each case, starts from a fresh layout: reserve 16
+pages at R with an anonymous PROT_NONE mmap(), then map page 0 of F at R
+with MAP_FIXED | MAP_PRIVATE, PROT_READ.  The VMA of F is then one page
+long and the rest of the reservation follows it.
+
+  1. mremap(R, 10 pages, 5 pages, 0)
+     B: returns R, no event, R + 5 pages to R + 10 pages are unmapped.
+     A: one event, offset 4096 length 16384, and EPERM; nothing unmapped.
+  2. mremap(R, 5 pages, 5 pages, 0)
+     B: returns R, no event.
+     A: the same event as in 1, and EPERM.
+  3. munmap() the 15 reserved pages after R, then
+     mremap(R, 1 page, 2 pages, 0)
+     A and B: one event, offset 4096 length 4096, and EPERM.  Page 0 is
+     still readable at R.
+  4. As 3, with a watcher which allows everything.
+     A and B: the same event, mremap() returns R, and R + 1 page reads
+     the byte of page 1.
+
+Cases 3 and 4 check that growth still asks.  The change does not depend
+on the filesystem; repeat case 1 on xfs only if that costs nothing.
+
+Flag: an event on B in case 1 or 2; no event on B in case 3 or 4; any
+kernel warning.  If A shows no event in cases 1 and 2 then my reading of
+the code is wrong and this patch is not needed: report that as the
+result.
+
+ mm/mremap.c |    2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+--- a/mm/mremap.c~mm-prevent-pre-content-bypass-through-mremap-and-remap_file_pages-fix
++++ a/mm/mremap.c
+@@ -2071,7 +2071,7 @@ retry:
+ 			goto out;
+ 
+ 		vma = vrm->vma;
+-		if (vma->vm_file &&
++		if (vrm->remap_type == MREMAP_EXPAND && vma->vm_file &&
+ 		    FMODE_FSNOTIFY_HSM(vma->vm_file->f_mode) &&
+ 		    vrm->new_len > vma->vm_end - vrm->addr) {
+ 			off = (loff_t)linear_page_index(vma, vma->vm_end)
+_
