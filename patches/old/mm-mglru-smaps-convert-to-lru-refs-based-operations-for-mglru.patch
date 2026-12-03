@@ -1,6 +1,6 @@
 From: Kairui Song <kasong@tencent.com>
 Subject: mm/mglru, smaps: convert to LRU refs based operations for MGLRU
-Date: Tue, 24 Nov 2026 02:53:03 +0800
+Date: Wed, 02 Dec 2026 04:18:51 +0800
 
 PG_referenced is only the lowest bit of the folio LRU refs count
 (LRU_REFS_FLAGS) now, and MGLRU never kept it stable: promotion used to
@@ -9,18 +9,18 @@ referenced count as a stable API now, we can use two helpers to provide
 in-kernel users a stable and sane reading of the referenced status of
 an LRU managed folio.
 
-Add folio_check_lru_refs() and folio_clear_lru_refs(), which use the refs
-count when MGLRU is enabled and PG_referenced otherwise, and switch the
-smaps paths over to them. The lru_gen_enabled() test stays inside the
-helpers, so its static key is not splattered over the few call sites.
+Add folio_test_lru_refs() and folio_clear_lru_refs(), which cover the
+PG_young page-idle hint and use the refs count when MGLRU is enabled and
+PG_referenced otherwise, and switch the smaps paths over to them.
 
 Convert smaps as the first user of them. MGLRU now reports every folio
 with a nonzero count, so the reading no longer flickers and clearing no
 longer results in an ambiguous status.
 
-The classical LRU case is unchanged.
+The classical LRU case is unchanged, and its internals keep using the
+raw PG_referenced helpers.
 
-Link: https://patch.msgid.link/20261124-mglru-fg-v6-11-8ffea39934a6@tencent.com
+Link: https://patch.msgid.link/20261202-mglru-fg-v7-11-5965a96d86d0@tencent.com
 Signed-off-by: Kairui Song <kasong@tencent.com>
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
 Reviewed-by: Kunwu Chan <kunwu.chan@gmail.com>
@@ -71,11 +71,10 @@ Cc: Hui Zhu <hui.zhu@linux.dev>
 Cc: Maxim Muzafarov <maxmuzaf@gmail.com>
 Cc: Tianyi Chen <hi@tychen.cc>
 Cc: Ridong Chen <ridong.chen@linux.dev>
-Cc: Harry Yoo <harry@kernel.org>
 
- fs/proc/task_mmu.c        |    6 +++---
- include/linux/mm_inline.h |   31 +++++++++++++++++++++++++++++++
- 2 files changed, 34 insertions(+), 3 deletions(-)
+ fs/proc/task_mmu.c        |    8 +++-----
+ include/linux/mm_inline.h |   35 +++++++++++++++++++++++++++++++++++
+ 2 files changed, 38 insertions(+), 5 deletions(-)
 
 --- a/fs/proc/task_mmu.c~mm-mglru-smaps-convert-to-lru-refs-based-operations-for-mglru
 +++ a/fs/proc/task_mmu.c
@@ -84,23 +83,25 @@ Cc: Harry Yoo <harry@kernel.org>
  	mss->resident += size;
  	/* Accumulate the size in pages that have been accessed. */
 -	if (young || folio_test_young(folio) || folio_test_referenced(folio))
-+	if (young || folio_test_young(folio) || folio_check_lru_refs(folio))
++	if (young || folio_test_lru_refs(folio))
  		mss->referenced += size;
  
  	/*
-@@ -1690,7 +1690,7 @@ static int clear_refs_pte_range(pmd_t *p
+@@ -1693,8 +1693,7 @@ static int clear_refs_pte_range(pmd_t *p
+ 
  		/* Clear accessed and referenced bits. */
  		pmdp_test_and_clear_young(vma, addr, pmd);
- 		folio_test_clear_young(folio);
+-		folio_test_clear_young(folio);
 -		folio_clear_referenced(folio);
 +		folio_clear_lru_refs(folio);
  out:
  		spin_unlock(ptl);
  		return 0;
-@@ -1719,7 +1719,7 @@ out:
+@@ -1722,8 +1721,7 @@ out:
+ 
  		/* Clear accessed and referenced bits. */
  		ptep_test_and_clear_young(vma, addr, pte);
- 		folio_test_clear_young(folio);
+-		folio_test_clear_young(folio);
 -		folio_clear_referenced(folio);
 +		folio_clear_lru_refs(folio);
  	}
@@ -108,20 +109,30 @@ Cc: Harry Yoo <harry@kernel.org>
  	cond_resched();
 --- a/include/linux/mm_inline.h~mm-mglru-smaps-convert-to-lru-refs-based-operations-for-mglru
 +++ a/include/linux/mm_inline.h
-@@ -513,6 +513,37 @@ static __always_inline void folio_inc_lr
+@@ -9,6 +9,7 @@
+ #include <linux/string.h>
+ #include <linux/userfaultfd_k.h>
+ #include <linux/leafops.h>
++#include <linux/page_idle.h>
+ 
+ /**
+  * folio_is_file_lru - Should the folio be on a file LRU or anon LRU?
+@@ -524,6 +525,40 @@ static __always_inline void folio_inc_lr
  	} while (!try_cmpxchg(folio_flags(folio, 0), &old_flags, new_flags));
  }
  
 +/**
-+ * folio_check_lru_refs - Test if an LRU managed folio has been referenced.
++ * folio_test_lru_refs - Test if an LRU managed folio has been referenced.
 + * @folio: The folio to test.
 + *
 + * Returns true if the MGLRU refs count is nonzero, or PG_referenced is set,
-+ * which is also correct for the non-MGLRU case. Kept as a separate helper,
-+ * to avoid splattering the lru_gen_enabled() static key.
++ * which is also correct for the non-MGLRU case, or if PG_young is set. Kept
++ * as a separate helper, to avoid splattering the lru_gen_enabled() static key.
 + */
-+static inline bool folio_check_lru_refs(const struct folio *folio)
++static inline bool folio_test_lru_refs(const struct folio *folio)
 +{
++	if (folio_test_young(folio))
++		return true;
 +	if (lru_gen_enabled())
 +		return folio_lru_refs(folio) > 0;
 +	return folio_test_referenced(folio);
@@ -132,11 +143,12 @@ Cc: Harry Yoo <harry@kernel.org>
 + * @folio: The folio to clear.
 + *
 + * Reset the MGLRU refs count to zero, or clear PG_referenced, leaving
-+ * PG_workingset alone for the non-MGLRU case. Kept as a separate helper
-+ * just like folio_check_lru_refs().
++ * PG_workingset alone for the non-MGLRU case, and clear PG_young. Kept as a
++ * separate helper just like folio_test_lru_refs().
 + */
 +static inline void folio_clear_lru_refs(struct folio *folio)
 +{
++	folio_test_clear_young(folio);
 +	if (lru_gen_enabled())
 +		folio_set_lru_refs(folio, 0);
 +	else

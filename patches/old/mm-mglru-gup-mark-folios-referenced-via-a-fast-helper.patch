@@ -1,6 +1,6 @@
 From: Kairui Song <kasong@tencent.com>
 Subject: mm/mglru, gup: mark folios referenced via a fast helper
-Date: Tue, 24 Nov 2026 02:53:02 +0800
+Date: Wed, 02 Dec 2026 04:18:50 +0800
 
 Introduce folio_inc_lru_refs_fast(): raise refs from 0 to
 LRU_REFS_REFERENCED via cmpxchg, or just set PG_referenced for the
@@ -19,18 +19,22 @@ an int so the subtraction of the offset-by-one encoding cannot fold to
 ULONG_MAX before it happens to avoid -Woverflow error with CONFIG_WERROR.
 
 This helper only aims to be fast, it exists so the gup fast path can
-stay a fast path. The new helper doesn't account for refs above
-LRU_REFS_REFERENCED but that's fine for now as GUP never used that
-or anything similar for CLRU either.
+stay a fast path: folio_set_referenced() would corrupt the MGLRU refs
+count, of which PG_referenced is bit 0, and folio_inc_lru_refs() is too
+heavy, while this one only raises the count to LRU_REFS_REFERENCED and
+never moves the folio to another generation, so a cmpxchg is all it
+needs. The new helper doesn't account for refs above LRU_REFS_REFERENCED
+but that's fine for now as GUP never used that or anything similar for
+CLRU either.
 
 Convert the gup fast-path sites. No behavior change for classical LRU,
 no regression for MGLRU either. Just prepare for the following changes
 by providing a helper that follows the new convention.
 
-Link: https://patch.msgid.link/20261124-mglru-fg-v6-10-8ffea39934a6@tencent.com
+Link: https://patch.msgid.link/20261202-mglru-fg-v7-10-5965a96d86d0@tencent.com
 Signed-off-by: Kairui Song <kasong@tencent.com>
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
-Tested-by: Zhao Zhenzhuo <zhaozhengzhuo@uniontech.com>
+Tested-by: Zhao Zhengzhuo <zhaozhengzhuo@uniontech.com>
 Reviewed-by: Kunwu Chan <kunwu.chan@gmail.com>
 Cc: Johannes Weiner <hannes@cmpxchg.org>
 Cc: Muchun Song <muchun.song@linux.dev>
@@ -77,17 +81,16 @@ Cc: Hui Zhu <hui.zhu@linux.dev>
 Cc: Maxim Muzafarov <maxmuzaf@gmail.com>
 Cc: Tianyi Chen <hi@tychen.cc>
 Cc: Ridong Chen <ridong.chen@linux.dev>
-Cc: Harry Yoo <harry@kernel.org>
 
- include/linux/mm_inline.h |   62 ++++++++++++++++++++++++++----------
+ include/linux/mm_inline.h |   63 ++++++++++++++++++++++++++----------
  mm/gup.c                  |    6 +--
- 2 files changed, 49 insertions(+), 19 deletions(-)
+ 2 files changed, 50 insertions(+), 19 deletions(-)
 
 --- a/include/linux/mm_inline.h~mm-mglru-gup-mark-folios-referenced-via-a-fast-helper
 +++ a/include/linux/mm_inline.h
-@@ -105,6 +105,22 @@ static __always_inline enum lru_list fol
- 	return lru;
- }
+@@ -127,6 +127,22 @@ static __always_inline enum lru_list fol
+ #define MIN_SEQ_UNBOUNDED	0UL
+ #define MAX_SEQ_UNBOUNDED	ULONG_MAX
  
 +/**
 + * lru_get_gen_flags - Return the LRU generation number from folio flags.
@@ -108,7 +111,7 @@ Cc: Harry Yoo <harry@kernel.org>
  #ifdef CONFIG_LRU_GEN
  
  static inline bool lru_gen_switching(void)
-@@ -168,22 +184,6 @@ static inline void lru_set_gen_flags(uns
+@@ -190,22 +206,6 @@ static inline void lru_set_gen_flags(uns
  	*flags |= (gen + 1UL) << LRU_GEN_PGOFF;
  }
  
@@ -131,7 +134,7 @@ Cc: Harry Yoo <harry@kernel.org>
  static inline int folio_lru_gen(const struct folio *folio)
  {
  	return lru_get_gen_flags(READ_ONCE(*const_folio_flags(folio, 0)));
-@@ -483,6 +483,36 @@ static inline bool lru_gen_del_folio(str
+@@ -493,6 +493,37 @@ static inline bool lru_gen_del_folio(str
  }
  #endif /* CONFIG_LRU_GEN */
  
@@ -141,27 +144,28 @@ Cc: Harry Yoo <harry@kernel.org>
 + *
 + * Raise refs from 0 to LRU_REFS_REFERENCED and leave hotter folios
 + * untouched. For a folio off the gen lists with MGLRU off, a plain
-+ * PG_referenced set.
++ * PG_referenced set. This replaces folio_set_referenced(), which corrupts
++ * the MGLRU refs count, for paths that must stay cheap like GUP-fast: no
++ * lruvec lookup, accounting or promotion. Use folio_mark_accessed()
++ * everywhere else.
 + */
 +static __always_inline void folio_inc_lru_refs_fast(struct folio *folio)
 +{
 +	unsigned long new_flags, old_flags = READ_ONCE(*folio_flags(folio, 0));
 +	unsigned int refs;
++	bool has_gen;
 +
 +	do {
++		has_gen = lru_get_gen_flags(old_flags) >= 0;
 +		refs = lru_get_refs_flags(old_flags);
-+		if (lru_get_gen_flags(old_flags) < 0 && !lru_gen_enabled()) {
-+			/* For CLRU, just do folio_set_referenced() */
-+			if (refs & LRU_REFS_REFERENCED)
-+				break;
-+			refs |= LRU_REFS_REFERENCED;
-+		} else {
++		if (has_gen || lru_gen_enabled()) {
 +			if (refs)
 +				break;
-+			refs = LRU_REFS_REFERENCED;
++		} else if (refs & LRU_REFS_REFERENCED) {
++			break;
 +		}
 +		new_flags = old_flags;
-+		lru_set_refs_flags(&new_flags, refs);
++		lru_set_refs_flags(&new_flags, refs | LRU_REFS_REFERENCED);
 +	} while (!try_cmpxchg(folio_flags(folio, 0), &old_flags, new_flags));
 +}
 +

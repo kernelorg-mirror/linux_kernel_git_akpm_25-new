@@ -1,6 +1,6 @@
 From: Kairui Song <kasong@tencent.com>
 Subject: mm/mglru: make folio_inc_lru_refs lruvec lockless
-Date: Tue, 24 Nov 2026 02:53:10 +0800
+Date: Wed, 02 Dec 2026 04:18:59 +0800
 
 The lruvec spinlock in folio_inc_lru_refs was only taken to keep
 concurrent aging from corrupting the size counters.  This is no
@@ -11,7 +11,9 @@ them.  The same argument is what lets folio_reset_lru_refs() update
 the counters without the lruvec lock.
 
 Use folio_lruvec_live_get()/folio_lruvec_live_put() to hold the RCU
-read lock around the lruvec lookup, and drop the spinlock entirely.
+read lock around the lruvec lookup, drop the spinlock entirely, and
+update the active/inactive counters with __update_lru_size_lockless(),
+like folio_reset_lru_refs().
 
 Without the lock, aging can advance max_seq while a promotion is in
 flight.  Generations are indexed by seq % MAX_NR_GENS, so the folio
@@ -30,11 +32,13 @@ implies gen >= 0, and lru_gen_update_size() needs no explicit guard.
 The active/inactive ABI update keeps its gen >= 0 check because an
 off-LRU folio has no lruvec to update.
 
-Link: https://patch.msgid.link/20261124-mglru-fg-v6-18-8ffea39934a6@tencent.com
+Link: https://patch.msgid.link/20261202-mglru-fg-v7-19-5965a96d86d0@tencent.com
 Signed-off-by: Kairui Song <kasong@tencent.com>
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
 Tested-by: Andrew Morton <akpm@linux-foundation.org>
 Reviewed-by: Kunwu Chan <kunwu.chan@gmail.com>
+Tested-by: Wang Lian (ByteDance) <lianux.mm@gmail.com>
+Tested-by: Tianyi Chen <hi@tychen.cc>
 Cc: Johannes Weiner <hannes@cmpxchg.org>
 Cc: Muchun Song <muchun.song@linux.dev>
 Cc: Qi Zheng <qi.zheng@linux.dev>
@@ -75,22 +79,19 @@ Cc: Kairui Song <ryncsn@gmail.com>
 Cc: Xiang Liu <liuxiang.277@bytedance.com>
 Cc: Ehab Ababneh <ehab.ababneh@intel.com>
 Cc: zhaozhengzhuo <zhaozhengzhuo@uniontech.com>
-Cc: wang lian <lianux.mm@gmail.com>
 Cc: Joanne Koong <joannelkoong@gmail.com>
 Cc: Hui Zhu <hui.zhu@linux.dev>
 Cc: Maxim Muzafarov <maxmuzaf@gmail.com>
-Cc: Tianyi Chen <hi@tychen.cc>
 Cc: Ridong Chen <ridong.chen@linux.dev>
-Cc: Harry Yoo <harry@kernel.org>
 
- include/linux/mm_inline.h |   10 +++----
- include/linux/mmzone.h    |    3 +-
- mm/vmscan.c               |   51 ++++++++++++++++++++++--------------
- 3 files changed, 39 insertions(+), 25 deletions(-)
+ include/linux/mm_inline.h |   10 ++---
+ include/linux/mmzone.h    |    3 +
+ mm/vmscan.c               |   62 ++++++++++++++++++++++--------------
+ 3 files changed, 46 insertions(+), 29 deletions(-)
 
 --- a/include/linux/mm_inline.h~mm-mglru-make-folio_inc_lru_refs-lruvec-lockless
 +++ a/include/linux/mm_inline.h
-@@ -335,10 +335,9 @@ static inline bool lru_gen_is_old(struct
+@@ -358,10 +358,9 @@ static inline bool lru_gen_is_old(struct
  	       gen == lru_gen_from_seq(min_seq + 1);
  }
  
@@ -103,7 +104,7 @@ Cc: Harry Yoo <harry@kernel.org>
  	int zone = folio_zonenum(folio);
  	int delta = folio_nr_pages(folio);
  	struct lru_gen_folio *lrugen = &lruvec->lrugen;
-@@ -417,7 +416,7 @@ static inline bool __lru_gen_add_folio(s
+@@ -443,7 +442,7 @@ static inline bool lru_gen_add_folio(str
  	/* use the refs from the atomic snapshot to avoid raced update */
  	refs = lru_get_refs_flags(flags);
  
@@ -112,17 +113,17 @@ Cc: Harry Yoo <harry@kernel.org>
  	if (lru_refs_is_active(refs))
  		lru += LRU_ACTIVE;
  	__update_lru_size(lruvec, lru, zone, delta);
-@@ -447,6 +446,7 @@ static inline bool lru_gen_del_folio(str
- 	unsigned long flags;
+@@ -462,6 +461,7 @@ static inline bool lru_gen_del_folio(str
+ 	unsigned long flags = READ_ONCE(*folio_flags(folio, 0)), new_flags;
  	unsigned int refs;
  	int gen;
 +	int type = folio_is_file_lru(folio);
  	int zone = folio_zonenum(folio);
  	int delta = folio_nr_pages(folio);
  	enum lru_list lru = folio_is_file_lru(folio) * LRU_INACTIVE_FILE;
-@@ -470,7 +470,7 @@ static inline bool lru_gen_del_folio(str
- 	if (!reclaiming && ((max_seq - gen) % MAX_NR_GENS) < MIN_NR_GENS)
- 		folio_set_active(folio);
+@@ -486,7 +486,7 @@ static inline bool lru_gen_del_folio(str
+ 			new_flags |= BIT(PG_active);
+ 	} while (!try_cmpxchg(folio_flags(folio, 0), &flags, new_flags));
  
 -	lru_gen_update_size(lruvec, folio, gen, -1);
 +	lru_gen_update_size(lruvec, type, folio, gen, -1);
@@ -195,7 +196,7 @@ Cc: Harry Yoo <harry@kernel.org>
  				gen = max_gen;
  			/* First access only defers eviction of an old generation */
  			else if (lru_gen_is_old(lruvec, file, old_gen))
-@@ -931,9 +929,19 @@ out:
+@@ -931,18 +929,35 @@ out:
  			break;
  	} while (!try_cmpxchg(folio_flags(folio, 0), &old_flags, new_flags));
  
@@ -216,23 +217,30 @@ Cc: Harry Yoo <harry@kernel.org>
 +
 +	if (lru_refs_is_active(old_refs) != lru_refs_is_active(refs) && gen >= 0) {
  		enum lru_list lru = file * LRU_INACTIVE_FILE;
++		enum zone_type zone = folio_zonenum(folio);
  
- 		__update_lru_size(lruvec, lru + lru_refs_is_active(old_refs),
-@@ -941,8 +949,12 @@ out:
- 		__update_lru_size(lruvec, lru + lru_refs_is_active(refs),
- 				  folio_zonenum(folio), nr_pages);
- 	}
+-		__update_lru_size(lruvec, lru + lru_refs_is_active(old_refs),
+-				  folio_zonenum(folio), -nr_pages);
+-		__update_lru_size(lruvec, lru + lru_refs_is_active(refs),
+-				  folio_zonenum(folio), nr_pages);
++		__update_lru_size_lockless(lruvec,
++					   lru + lru_refs_is_active(old_refs),
++					   zone, -nr_pages);
++		__update_lru_size_lockless(lruvec,
++					   lru + lru_refs_is_active(refs),
++					   zone, nr_pages);
++	}
 +	if (aged) {
 +		aged = false;
 +		goto retry;
-+	}
+ 	}
  	if (lruvec)
 -		lruvec_unlock_irq(lruvec);
 +		folio_lruvec_live_put(lruvec);
  }
  
  /**
-@@ -3527,12 +3539,13 @@ static int __folio_inc_gen(struct lruvec
+@@ -3592,12 +3607,13 @@ static int __folio_inc_gen(struct lruvec
  /* protect pages selected by the tier PID controller */
  static int folio_inc_gen(struct lruvec *lruvec, struct folio *folio, int old_gen)
  {

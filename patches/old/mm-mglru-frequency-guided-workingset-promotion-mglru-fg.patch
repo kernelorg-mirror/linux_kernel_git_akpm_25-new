@@ -1,6 +1,6 @@
 From: Kairui Song <kasong@tencent.com>
 Subject: mm/mglru: frequency guided workingset promotion (MGLRU-FG)
-Date: Tue, 24 Nov 2026 02:52:59 +0800
+Date: Wed, 02 Dec 2026 04:18:47 +0800
 
 Complement MGLRU's eviction-time tier-PID protection with access-time
 frequency-guided promotion.  Introduce a unified set of helpers based on
@@ -89,11 +89,13 @@ PG_workingset and PG_referenced are no longer independent flags under
 MGLRU, so existing raw folio_test_*() callers need to be adjusted, which
 is covered by the following commits.
 
-Link: https://patch.msgid.link/20261124-mglru-fg-v6-7-8ffea39934a6@tencent.com
+Link: https://patch.msgid.link/20261202-mglru-fg-v7-7-5965a96d86d0@tencent.com
 Signed-off-by: Kairui Song <kasong@tencent.com>
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
 Tested-by: Andrew Morton <akpm@linux-foundation.org>
 Reviewed-by: Kunwu Chan <kunwu.chan@gmail.com>
+Tested-by: Wang Lian (ByteDance) <lianux.mm@gmail.com>
+Tested-by: Tianyi Chen <hi@tychen.cc>
 Cc: Johannes Weiner <hannes@cmpxchg.org>
 Cc: Muchun Song <muchun.song@linux.dev>
 Cc: Qi Zheng <qi.zheng@linux.dev>
@@ -134,13 +136,10 @@ Cc: Kairui Song <ryncsn@gmail.com>
 Cc: Xiang Liu <liuxiang.277@bytedance.com>
 Cc: Ehab Ababneh <ehab.ababneh@intel.com>
 Cc: zhaozhengzhuo <zhaozhengzhuo@uniontech.com>
-Cc: wang lian <lianux.mm@gmail.com>
 Cc: Joanne Koong <joannelkoong@gmail.com>
 Cc: Hui Zhu <hui.zhu@linux.dev>
 Cc: Maxim Muzafarov <maxmuzaf@gmail.com>
-Cc: Tianyi Chen <hi@tychen.cc>
 Cc: Ridong Chen <ridong.chen@linux.dev>
-Cc: Harry Yoo <harry@kernel.org>
 
  include/linux/mm_inline.h |  107 +++++++----
  include/linux/mmzone.h    |  130 +++++++++----
@@ -152,7 +151,7 @@ Cc: Harry Yoo <harry@kernel.org>
 
 --- a/include/linux/mm_inline.h~mm-mglru-frequency-guided-workingset-promotion-mglru-fg
 +++ a/include/linux/mm_inline.h
-@@ -144,12 +144,14 @@ static inline int lru_hist_from_seq(unsi
+@@ -166,12 +166,14 @@ static inline int lru_hist_from_seq(unsi
  	return seq % NR_HIST_GENS;
  }
  
@@ -172,7 +171,7 @@ Cc: Harry Yoo <harry@kernel.org>
  }
  
  /**
-@@ -187,21 +189,24 @@ static inline int lru_get_gen_flags(unsi
+@@ -209,21 +211,24 @@ static inline int lru_get_gen_flags(unsi
   * @flags: pointer to the folio flags
   * @refs: referenced / access count number, between 0 and LRU_REFS_MAX, inclusive.
   *
@@ -207,7 +206,7 @@ Cc: Harry Yoo <harry@kernel.org>
  }
  
  /**
-@@ -210,22 +215,31 @@ static inline void lru_set_refs_flags(un
+@@ -232,22 +237,31 @@ static inline void lru_set_refs_flags(un
   *
   * Reads the LRU referenced count set by lru_set_refs_flags().
   */
@@ -248,7 +247,7 @@ Cc: Harry Yoo <harry@kernel.org>
  static inline void folio_set_lru_refs(struct folio *folio, unsigned int refs)
  {
  	unsigned long new_flags, old_flags = READ_ONCE(*folio_flags(folio, 0));
-@@ -238,14 +252,26 @@ static inline void folio_set_lru_refs(st
+@@ -260,14 +274,26 @@ static inline void folio_set_lru_refs(st
  	} while (!try_cmpxchg(folio_flags(folio, 0), &old_flags, new_flags));
  }
  
@@ -276,13 +275,11 @@ Cc: Harry Yoo <harry@kernel.org>
  
  	VM_WARN_ON_ONCE(gen >= MAX_NR_GENS);
  
-@@ -302,23 +328,24 @@ static inline unsigned long lru_gen_foli
- 					      bool reclaiming)
- {
+@@ -325,27 +351,28 @@ static inline unsigned long lru_gen_foli
  	int age;
-+	bool workingset = lru_refs_is_workingset(folio_lru_refs(folio));
  	int type = folio_is_file_lru(folio);
  	const struct lru_gen_folio *lrugen = &lruvec->lrugen;
++	bool workingset = lru_refs_is_workingset(folio_lru_refs(folio));
  
  	/*
 -	 * +-----------------------------------+-----------------------------------+
@@ -309,10 +306,8 @@ Cc: Harry Yoo <harry@kernel.org>
  	if (folio_test_active(folio))
 -		age = MIN_NR_GENS - folio_test_workingset(folio);
 +		age = MIN_NR_GENS - workingset;
- 	else if (reclaiming)
- 		age = MAX_NR_GENS;
  	else if ((!folio_is_file_lru(folio) && !folio_test_swapcache(folio)) ||
-@@ -326,7 +353,7 @@ static inline unsigned long lru_gen_foli
+ 		 (folio_test_reclaim(folio) &&
  		  (folio_test_dirty(folio) || folio_test_writeback(folio))))
  		age = MIN_NR_GENS;
  	else
@@ -321,7 +316,7 @@ Cc: Harry Yoo <harry@kernel.org>
  
  	return max(READ_ONCE(lrugen->max_seq) - age + 1, READ_ONCE(lrugen->min_seq[type]));
  }
-@@ -341,6 +368,7 @@ static inline bool __lru_gen_add_folio(s
+@@ -366,6 +393,7 @@ static inline bool lru_gen_add_folio(str
  	int zone = folio_zonenum(folio);
  	struct lru_gen_folio *lrugen = &lruvec->lrugen;
  
@@ -329,7 +324,7 @@ Cc: Harry Yoo <harry@kernel.org>
  	VM_WARN_ON_ONCE_FOLIO(gen != -1, folio);
  
  	if (folio_test_unevictable(folio) || !lrugen->enabled)
-@@ -408,7 +436,6 @@ static inline bool lru_gen_del_folio(str
+@@ -422,7 +450,6 @@ static inline bool lru_gen_del_folio(str
   */
  static inline void folio_migrate_lru_refs(struct folio *new, const struct folio *old)
  {
@@ -337,7 +332,7 @@ Cc: Harry Yoo <harry@kernel.org>
  	folio_set_lru_refs(new, folio_lru_refs(old));
  }
  #else /* !CONFIG_LRU_GEN */
-@@ -444,6 +471,10 @@ static inline bool lru_gen_del_folio(str
+@@ -454,6 +481,10 @@ static inline bool lru_gen_del_folio(str
  	return false;
  }
  
@@ -834,7 +829,7 @@ Cc: Harry Yoo <harry@kernel.org>
  	}
  
  	referenced_folio = folio_test_clear_referenced(folio);
-@@ -3155,9 +3322,9 @@ static bool iterate_mm_list_nowalk(struc
+@@ -3218,9 +3385,9 @@ static bool iterate_mm_list_nowalk(struc
   * P term over the generations previously evicted, using the smoothing factor
   * 1/2; the D term isn't supported.
   *
@@ -847,7 +842,7 @@ Cc: Harry Yoo <harry@kernel.org>
   *
   * The error is the difference between the SP and the PV; the correction is to
   * turn off protection when SP>PV or turn on protection when SP<PV.
-@@ -3245,52 +3412,15 @@ static bool positive_ctrl_err(struct ctr
+@@ -3308,52 +3475,15 @@ static bool positive_ctrl_err(struct ctr
   *                          the aging
   ******************************************************************************/
  
@@ -902,7 +897,7 @@ Cc: Harry Yoo <harry@kernel.org>
  		if (new_gen >= 0 && new_gen != old_gen) {
  			if (increased)
  				*increased = false;
-@@ -3299,9 +3429,9 @@ static int __folio_inc_gen(struct folio
+@@ -3362,9 +3492,9 @@ static int __folio_inc_gen(struct folio
  
  		new_flags = old_flags;
  		new_gen = (old_gen + 1) % MAX_NR_GENS;
@@ -914,7 +909,7 @@ Cc: Harry Yoo <harry@kernel.org>
  	} while (!try_cmpxchg(folio_flags(folio, 0), &old_flags, new_flags));
  
  	if (increased)
-@@ -3309,7 +3439,7 @@ static int __folio_inc_gen(struct folio
+@@ -3372,7 +3502,7 @@ static int __folio_inc_gen(struct folio
  	return new_gen;
  }
  
@@ -923,7 +918,7 @@ Cc: Harry Yoo <harry@kernel.org>
  static int folio_inc_gen(struct lruvec *lruvec, struct folio *folio, int old_gen)
  {
  	int new_gen;
-@@ -3318,6 +3448,7 @@ static int folio_inc_gen(struct lruvec *
+@@ -3381,6 +3511,7 @@ static int folio_inc_gen(struct lruvec *
  	new_gen = __folio_inc_gen(folio, old_gen, &gen_increased);
  	if (gen_increased)
  		lru_gen_update_size(lruvec, folio, old_gen, new_gen);
@@ -931,7 +926,7 @@ Cc: Harry Yoo <harry@kernel.org>
  	return new_gen;
  }
  
-@@ -3512,25 +3643,25 @@ static void walk_update_folio(struct lru
+@@ -3575,25 +3706,25 @@ static void walk_update_folio(struct lru
  		struct lruvec *lruvec, struct folio *folio, bool dirty)
  {
  	int new_gen, old_gen, type;
@@ -964,7 +959,7 @@ Cc: Harry Yoo <harry@kernel.org>
  	}
  }
  
-@@ -3936,8 +4067,8 @@ static bool inc_min_seq(struct lruvec *l
+@@ -3999,8 +4130,8 @@ static bool inc_min_seq(struct lruvec *l
  		while (pos != head) {
  			struct folio *folio = list_entry(pos, struct folio, lru);
  			long nr_pages = folio_nr_pages(folio);
@@ -975,7 +970,7 @@ Cc: Harry Yoo <harry@kernel.org>
  			bool gen_increased;
  
  			VM_WARN_ON_ONCE_FOLIO(folio_test_unevictable(folio), folio);
-@@ -3957,13 +4088,8 @@ static bool inc_min_seq(struct lruvec *l
+@@ -4020,13 +4151,8 @@ static bool inc_min_seq(struct lruvec *l
  				delta += nr_pages;
  				batch_end = &folio->lru;
  
@@ -991,7 +986,7 @@ Cc: Harry Yoo <harry@kernel.org>
  			} else {
  				flush_lru_batch(head, &batch_end, target_list);
  				list_move(&folio->lru, &lrugen->folios[new_gen][type][zone]);
-@@ -4688,9 +4814,8 @@ static bool sort_folio(struct lruvec *lr
+@@ -4756,9 +4882,8 @@ static bool sort_folio(struct lruvec *lr
  	int type = folio_is_file_lru(folio);
  	int zone = folio_zonenum(folio);
  	int delta = folio_nr_pages(folio);
@@ -1003,7 +998,7 @@ Cc: Harry Yoo <harry@kernel.org>
  	struct lru_gen_folio *lrugen = &lruvec->lrugen;
  
  	VM_WARN_ON_ONCE_FOLIO(gen >= MAX_NR_GENS, folio);
-@@ -4715,17 +4840,15 @@ static bool sort_folio(struct lruvec *lr
+@@ -4783,17 +4908,15 @@ static bool sort_folio(struct lruvec *lr
  		return false;
  
  	/* protected */
@@ -1026,7 +1021,7 @@ Cc: Harry Yoo <harry@kernel.org>
  		return true;
  	}
  
-@@ -4746,10 +4869,6 @@ static bool isolate_folio(struct lruvec
+@@ -4823,10 +4946,6 @@ static bool isolate_folio(struct lruvec
  		return false;
  	}
  
@@ -1037,7 +1032,7 @@ Cc: Harry Yoo <harry@kernel.org>
  	success = lru_gen_del_folio(lruvec, folio, true);
  	VM_WARN_ON_ONCE_FOLIO(!success, folio);
  
-@@ -4861,13 +4980,14 @@ static int get_tier_idx(struct lruvec *l
+@@ -4938,13 +5057,14 @@ static int get_tier_idx(struct lruvec *l
  	struct ctrl_pos sp, pv;
  
  	/*
@@ -1057,7 +1052,7 @@ Cc: Harry Yoo <harry@kernel.org>
  		if (!positive_ctrl_err(&sp, &pv))
  			break;
  	}
-@@ -5045,12 +5165,11 @@ retry:
+@@ -5122,12 +5242,11 @@ retry:
  		}
  
  		/*
