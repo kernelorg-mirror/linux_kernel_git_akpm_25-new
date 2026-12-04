@@ -1,6 +1,6 @@
 From: Shakeel Butt <shakeel.butt@linux.dev>
 Subject: cgroup: don't hold cgroup_mutex for cgroup.kill
-Date: Sun, 29 Nov 2026 10:35:23 -0800
+Date: Mon, 30 Nov 2026 09:34:24 -0800
 
 cgroup.kill holds cgroup_mutex while it signals every task in the subtree.
 It is often used when the system is already in trouble, so it should not
@@ -23,8 +23,16 @@ kill. Replace it:
    task leaves a css_set in a subtree being killed,
    cgroup_migrate_execute() kills it. This covers moves out of the
    subtree, moves inside it, and css_set changes from controller changes.
-   Tasks that move in are left alone. A global count of running kills
-   lets migrations skip the check when no kill runs.
+   Tasks that move in are left alone. A list of running kills lets
+   migrations skip the check when no kill runs.
+
+ - The walk sends SIGKILL from the writer, and a pid namespace init
+   ignores it unless the writer is outside the init's pid namespace. In
+   cgroup_migrate_execute(), current is the migrating task instead. So
+   each kill records its writer's pid, and a task that leaves the subtree
+   gets a forced SIGKILL only if one of the writers is outside its pid
+   namespace. Otherwise a pid namespace init is left alone, as the walk
+   would leave it.
 
  - Kill a CLONE_INTO_CGROUP child if its parent's subtree was being killed
    at any time during the fork.
@@ -35,24 +43,36 @@ kill. Replace it:
 
  - Only an empty cgroup can switch to threaded, but threads from outside
    could join it while a kill of it still runs, and the checks above
-   would kill their whole process. Make the kill and the switch exclude
-   each other with a CGRP_THREADED flag that changes under css_set_lock:
-   the switch fails with EBUSY while the cgroup is being killed, and
-   cgroup.kill fails with EOPNOTSUPP once a switch has started.
-   cgroup.kill checks for a removed cgroup in the same section.
+   would kill their whole process. So the switch fails with EBUSY while
+   the cgroup is being killed. cgroup.kill returns right away for an
+   empty subtree, which has nothing to kill, and nothing can enter the
+   cgroup during the switch, so no kill can start during the switch. A
+   CGRP_THREADED flag is set under css_set_lock when the switch succeeds,
+   and cgroup.kill fails with EOPNOTSUPP once it is set. cgroup.kill
+   checks for a removed cgroup in the same section.
+
+The walk relies on the task iterator to return every task that stays in
+a cgroup during the walk. This needs "cgroup: don't lose a task in
+css_task_iter when a migration fails".
 
 Document that a process moved out of the tree or inside it during a kill
-is killed, that a process moved in may or may not be, and the new EBUSY.
+is killed, and so is a CLONE_INTO_CGROUP child that a process in the tree
+creates outside of it. Also document that a process moved in may or may
+not be killed, and the new EBUSY.
 
 Tested in a VM, with sleeps added by a debug patch that is not part of
 this series. Tasks moved inside or out of the subtree, and a
-CLONE_INTO_CGROUP child of a task in it, all died. With the matching check
-turned off, they survived. A switch to threaded during a kill failed with
-EBUSY. With that check turned off, an outside thread that joined and
-created a thread took its whole process down. The test_kill and test_core
-selftests pass with lockdep on.
+CLONE_INTO_CGROUP child of a task in it, all died, and so did a task
+whose migration failed during the walk. A pid namespace init that moved
+during a kill died when the kill was written from the host, and survived
+when it was written inside its namespace, as it does with the walk. With
+the matching check turned off, these tests failed. A switch to threaded
+during a kill failed with EBUSY, and a kill during a switch that failed
+returned 0. With the EBUSY check turned off, an outside thread that
+joined and created a thread took its whole process down. The test_kill
+and test_core selftests pass with lockdep on.
 
-Link: https://patch.msgid.link/20261129183524.1052436-9-shakeel.butt@linux.dev
+Link: https://patch.msgid.link/20261130173425.4117363-11-shakeel.butt@linux.dev
 Signed-off-by: Shakeel Butt <shakeel.butt@linux.dev>
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
 Cc: Tejun Heo <tj@kernel.org>
@@ -67,24 +87,25 @@ Cc: Suren Baghdasaryan <surenb@google.com>
 Cc: T.J. Mercier <tjmercier@google.com>
 Cc: Usama Arif <usama.arif@linux.dev>
 
- Documentation/admin-guide/cgroup-v2.rst |    9 
+ Documentation/admin-guide/cgroup-v2.rst |   10 
  include/linux/cgroup-defs.h             |   18 +
  include/linux/sched/task.h              |    1 
- kernel/cgroup/cgroup.c                  |  199 ++++++++++++++++++----
- 4 files changed, 187 insertions(+), 40 deletions(-)
+ kernel/cgroup/cgroup.c                  |  246 ++++++++++++++++++----
+ 4 files changed, 235 insertions(+), 40 deletions(-)
 
 --- a/Documentation/admin-guide/cgroup-v2.rst~cgroup-dont-hold-cgroup_mutex-for-cgroupkill
 +++ a/Documentation/admin-guide/cgroup-v2.rst
-@@ -1057,11 +1057,16 @@ All cgroup core files are prefixed with
+@@ -1057,11 +1057,17 @@ All cgroup core files are prefixed with
  	tree will be killed via SIGKILL.
  
  	Killing a cgroup tree will deal with concurrent forks appropriately and
 -	is protected against migrations.
 +	is protected against migrations: a process that is moved out of the
 +	tree, or between its cgroups, while the tree is being killed is killed
-+	as well.  A process that is moved into the tree, or created in it with
-+	CLONE_INTO_CGROUP from outside, while the tree is being killed may or
-+	may not be killed.
++	as well, and so is a process that a process in the tree creates
++	outside of it with CLONE_INTO_CGROUP.  A process that is moved into
++	the tree, or created in it with CLONE_INTO_CGROUP from outside, while
++	the tree is being killed may or may not be killed.
  
  	In a threaded cgroup, writing this file fails with EOPNOTSUPP as
  	killing cgroups is a process directed operation, i.e. it affects
@@ -102,9 +123,9 @@ Cc: Usama Arif <usama.arif@linux.dev>
  	CGRP_FROZEN,
 +
 +	/*
-+	 * cgroup.type is threaded or is being switched to threaded.  Changed
-+	 * under css_set_lock, so that a kill of the cgroup and a switch to
-+	 * threaded exclude each other, see cgroup_enable_threaded().
++	 * cgroup.type is threaded.  Set under css_set_lock when a switch to
++	 * threaded succeeds, so that a kill of the cgroup and the switch exclude
++	 * each other, see cgroup_enable_threaded() and cgroup_kill().
 +	 */
 +	CGRP_THREADED,
  };
@@ -142,12 +163,21 @@ Cc: Usama Arif <usama.arif@linux.dev>
  /*
 --- a/kernel/cgroup/cgroup.c~cgroup-dont-hold-cgroup_mutex-for-cgroupkill
 +++ a/kernel/cgroup/cgroup.c
-@@ -2605,6 +2605,35 @@ void cgroup_attach_unlock(enum cgroup_at
+@@ -2634,6 +2634,81 @@ void cgroup_attach_unlock(enum cgroup_at
  	cpus_read_unlock();
  }
  
-+/* cgroup.kill writes in progress, protected by css_set_lock */
-+static unsigned int cgroup_nr_kills;
++/*
++ * A cgroup.kill write in progress.  It lives on the writer's stack and is on
++ * cgroup_kills, which is protected by css_set_lock.
++ */
++struct cgroup_kill_ctx {
++	struct list_head node;
++	struct cgroup *cgrp;		/* the cgroup written to */
++	struct pid *writer;		/* see cgroup_kill_leaving_task() */
++};
++
++static LIST_HEAD(cgroup_kills);
 +
 +/**
 + * cgroup_subtree_kill_seq - sample the cgroup.kill state of a cgroup's subtrees
@@ -175,64 +205,93 @@ Cc: Usama Arif <usama.arif@linux.dev>
 +	return seq;
 +}
 +
++/**
++ * cgroup_kill_leaving_task - kill a task that leaves a subtree being killed
++ * @task: task leaving a css_set of @cgrp
++ * @cgrp: cgroup of interest
++ *
++ * If a kill of @cgrp's subtree or of an ancestor's subtree is in progress,
++ * kill @task the way the walk of that kill would.  The walk sends SIGKILL from
++ * the writer, and a pid namespace init ignores it unless the writer is outside
++ * its pid namespace, see send_signal_locked().  current is the migrating task,
++ * so decide for the writers here.
++ */
++static void cgroup_kill_leaving_task(struct task_struct *task,
++				     struct cgroup *cgrp)
++{
++	struct pid_namespace *ns = task_active_pid_ns(task);
++	bool killing = false, force = false;
++	struct cgroup_kill_ctx *kill;
++	unsigned long flags;
++
++	lockdep_assert_held(&css_set_lock);
++
++	list_for_each_entry(kill, &cgroup_kills, node) {
++		if (!cgroup_is_descendant(cgrp, kill->cgrp))
++			continue;
++		killing = true;
++		if (!pid_nr_ns(kill->writer, ns))
++			force = true;
++	}
++
++	if (!killing || (task->flags & PF_KTHREAD) ||
++	    !lock_task_sighand(task, &flags))
++		return;
++	if (force || !(task->signal->flags & SIGNAL_UNKILLABLE))
++		send_signal_locked(SIGKILL, SEND_SIG_PRIV, task, PIDTYPE_TGID);
++	unlock_task_sighand(task, &flags);
++}
++
  /**
   * cgroup_migrate_add_task - add a migration target task to a migration context
   * @task: target task
-@@ -2786,10 +2815,19 @@ static int cgroup_migrate_execute(struct
- 	 */
- 	spin_lock_irq(&css_set_lock);
- 	list_for_each_entry(cset, &tset->src_csets, mg_node) {
-+		bool kill = false;
-+
-+		/* don't let tasks out of a subtree being killed, see cgroup_kill() */
-+		if (cgroup_nr_kills)
-+			cgroup_subtree_kill_seq(cset->dfl_cgrp, &kill);
-+
- 		list_for_each_entry_safe(task, tmp_task, &cset->mg_tasks, cg_list) {
+@@ -2819,6 +2894,10 @@ static int cgroup_migrate_execute(struct
  			struct css_set *from_cset = task_css_set(task);
  			struct css_set *to_cset = cset->mg_dst_cset;
  
-+			if (unlikely(kill) && !(task->flags & PF_KTHREAD))
-+				send_sig(SIGKILL, task, 0);
++			/* a task can't leave a subtree being killed */
++			if (unlikely(!list_empty(&cgroup_kills)))
++				cgroup_kill_leaving_task(task, cset->dfl_cgrp);
 +
  			get_css_set(to_cset);
  			to_cset->nr_tasks++;
  			css_set_move_task(task, from_cset, to_cset, true);
-@@ -3781,6 +3819,20 @@ static int cgroup_enable_threaded(struct
+@@ -3810,6 +3889,20 @@ static int cgroup_enable_threaded(struct
  		return -EOPNOTSUPP;
  
  	/*
 +	 * cgroup.kill doesn't hold cgroup_mutex.  Threads that join @cgrp
 +	 * after the switch could be killed with their whole process by a kill
 +	 * of @cgrp that is still running, so don't switch during such a kill.
-+	 * Set the flag now, so that new kills of @cgrp fail, see cgroup_kill().
++	 * No new kill of @cgrp can start until we're done: @cgrp is empty,
++	 * nothing can enter it while we hold cgroup_mutex, and cgroup_kill()
++	 * returns right away for an empty subtree.
 +	 */
 +	spin_lock_irq(&css_set_lock);
-+	if (cgrp->nr_subtree_kills) {
-+		spin_unlock_irq(&css_set_lock);
-+		return -EBUSY;
-+	}
-+	set_bit(CGRP_THREADED, &cgrp->flags);
++	ret = cgrp->nr_subtree_kills ? -EBUSY : 0;
 +	spin_unlock_irq(&css_set_lock);
++	if (ret)
++		return ret;
 +
 +	/*
  	 * The following shouldn't cause actual migrations and should
  	 * always succeed.
  	 */
-@@ -3795,6 +3847,12 @@ static int cgroup_enable_threaded(struct
+@@ -3824,6 +3917,13 @@ static int cgroup_enable_threaded(struct
  		parent->nr_threaded_children++;
  
  	cgroup_finalize_control(cgrp, ret);
 +
-+	if (ret) {
++	/* new kills of @cgrp fail from now on, see cgroup_kill() */
++	if (!ret) {
 +		spin_lock_irq(&css_set_lock);
-+		clear_bit(CGRP_THREADED, &cgrp->flags);
++		set_bit(CGRP_THREADED, &cgrp->flags);
 +		spin_unlock_irq(&css_set_lock);
 +	}
  	return ret;
  }
  
-@@ -4319,18 +4377,16 @@ static void __cgroup_kill(struct cgroup
+@@ -4348,18 +4448,16 @@ static void __cgroup_kill(struct cgroup
  	struct css_task_iter it;
  	struct task_struct *task;
  
@@ -257,7 +316,7 @@ Cc: Usama Arif <usama.arif@linux.dev>
  	spin_unlock_irq(&css_set_lock);
  
  	css_task_iter_start(&cgrp->self, CSS_TASK_ITER_THREADED, &it);
-@@ -4349,18 +4405,78 @@ static void __cgroup_kill(struct cgroup
+@@ -4378,18 +4476,83 @@ static void __cgroup_kill(struct cgroup
  
  	spin_lock_irq(&css_set_lock);
  	cgrp->kill_seq++;
@@ -274,12 +333,13 @@ Cc: Usama Arif <usama.arif@linux.dev>
 + * - a regular fork links the child next to the parent, see __cgroup_kill();
 + * - cgroup_migrate_execute() kills a task leaving a css_set of a cgroup in the
 + *   subtree, which covers moves out of the subtree, moves between its cgroups
-+ *   and css_set changes from controller changes;
++ *   and css_set changes from controller changes.  It decides like the walk
++ *   would, see cgroup_kill_leaving_task();
 + * - cgroup_post_fork() kills a CLONE_INTO_CGROUP child whose parent is in the
 + *   subtree while it is being killed.
 + *
 + * Tasks that join the subtree from outside after the kill started may or may
-+ * not be killed.
++ * not be killed.  So a kill of an empty subtree has nothing to do.
 + *
 + * Killing is a process directed operation, i.e. the whole thread-group is
 + * taken down, so act like we do for cgroup.procs and refuse threaded cgroups.
@@ -289,6 +349,7 @@ Cc: Usama Arif <usama.arif@linux.dev>
 + */
 +static int cgroup_kill(struct cgroup *cgrp)
  {
++	struct cgroup_kill_ctx kill = { .cgrp = cgrp };
  	struct cgroup_subsys_state *css;
 -	struct cgroup *dsct;
 +	int ret = 0;
@@ -299,13 +360,15 @@ Cc: Usama Arif <usama.arif@linux.dev>
 +		ret = -ENODEV;
 +	else if (test_bit(CGRP_THREADED, &cgrp->flags))
 +		ret = -EOPNOTSUPP;
-+	if (ret) {
++	/* an empty subtree has nothing to kill, see above */
++	if (ret || !cgroup_is_populated(cgrp)) {
 +		spin_unlock_irq(&css_set_lock);
 +		return ret;
 +	}
++	kill.writer = get_pid(task_pid(current));
++	list_add(&kill.node, &cgroup_kills);
 +	cgrp->subtree_kill_seq++;
 +	cgrp->nr_subtree_kills++;
-+	cgroup_nr_kills++;
 +	spin_unlock_irq(&css_set_lock);
 +
 +	rcu_read_lock();
@@ -321,27 +384,28 @@ Cc: Usama Arif <usama.arif@linux.dev>
 +		if (!css_tryget_online(css))
 +			continue;
 +		rcu_read_unlock();
++
++		__cgroup_kill(css->cgroup);
++		cond_resched();
  
 -	cgroup_for_each_live_descendant_pre(dsct, css, cgrp)
 -		__cgroup_kill(dsct);
-+		__cgroup_kill(css->cgroup);
-+		cond_resched();
-+
 +		rcu_read_lock();
 +		css_put(css);
 +	}
 +	rcu_read_unlock();
 +
 +	spin_lock_irq(&css_set_lock);
++	list_del(&kill.node);
 +	cgrp->subtree_kill_seq++;
 +	cgrp->nr_subtree_kills--;
-+	cgroup_nr_kills--;
 +	spin_unlock_irq(&css_set_lock);
++	put_pid(kill.writer);
 +	return 0;
  }
  
  static ssize_t cgroup_kill_write(struct kernfs_open_file *of, char *buf,
-@@ -4377,21 +4493,17 @@ static ssize_t cgroup_kill_write(struct
+@@ -4406,21 +4569,17 @@ static ssize_t cgroup_kill_write(struct
  	if (kill != 1)
  		return -ERANGE;
  
@@ -370,7 +434,7 @@ Cc: Usama Arif <usama.arif@linux.dev>
  
  	return ret ?: nbytes;
  }
-@@ -7040,9 +7152,18 @@ static int cgroup_css_set_fork(struct ke
+@@ -7069,9 +7228,18 @@ static int cgroup_css_set_fork(struct ke
  		goto err;
  	}
  
@@ -390,7 +454,7 @@ Cc: Usama Arif <usama.arif@linux.dev>
  	return ret;
  
  err:
-@@ -7164,7 +7285,7 @@ void cgroup_post_fork(struct task_struct
+@@ -7193,7 +7361,7 @@ void cgroup_post_fork(struct task_struct
  {
  	unsigned int cgrp_kill_seq = 0;
  	unsigned long cgrp_flags = 0;
@@ -399,7 +463,7 @@ Cc: Usama Arif <usama.arif@linux.dev>
  	struct cgroup_subsys *ss;
  	struct css_set *cset;
  	int i;
-@@ -7176,13 +7297,22 @@ void cgroup_post_fork(struct task_struct
+@@ -7205,13 +7373,22 @@ void cgroup_post_fork(struct task_struct
  
  	/* init tasks are special, only link regular threads */
  	if (likely(child->pid)) {
@@ -429,7 +493,7 @@ Cc: Usama Arif <usama.arif@linux.dev>
  
  		WARN_ON_ONCE(!list_empty(&child->cg_list));
  		cset->nr_tasks++;
-@@ -7217,8 +7347,7 @@ void cgroup_post_fork(struct task_struct
+@@ -7246,8 +7423,7 @@ void cgroup_post_fork(struct task_struct
  		 * child down right after we finished preparing it for
  		 * userspace.
  		 */
