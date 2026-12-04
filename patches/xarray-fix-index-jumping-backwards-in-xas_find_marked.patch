@@ -12,8 +12,8 @@ Folios under writeback cannot be split, and this review has not found
 a case where a data-integrity sync reports success without writing
 the requested dirty data.
 
-xas_find_marked() can move xa_index backwards to the canonical slot
-of a multi-index entry. After the cursor is walked, xa_offset can
+xas_find_marked() can move xa_index backwards to the first slot of
+a multi-index entry. After the cursor is walked, xa_offset can
 also disagree with xa_index. If that entry is split, the next search
 can return a marked entry below the index already reached.
 
@@ -23,16 +23,44 @@ when the two disagree. Return XA_RETRY_ENTRY if a changed tree would
 move the index backwards or descend into the wrong node. Have
 xa_find_after() handle the retry before its sibling check.
 
+A marked slot which the search has selected can be replaced with a sibling
+entry by a concurrent multi-index store.  Keep advancing in that case.
+Going back to the entry's first slot would leave xa_offset behind xa_index
+and could return an entry already passed, which xa_find_after() could then
+mistake for a sibling of its starting entry and skip.
+
+An entry can also be split under RCU after xas_find_marked() has read the
+sibling entry in xa_index's slot and before it reads the entry's first
+slot.  The first slot then holds the first of the new, smaller entries.
+That would be returned although xa_index is in one of the others, and the
+next call would skip the entry which is now at xa_index.  Read xa_index's
+slot again before returning, and return XA_RETRY_ENTRY if it no longer
+points to xa_offset.  This needs an smp_rmb(): xas_split() and
+xas_try_split() write xa_index's slot before they write the first slot,
+and we read them in the other order.  No in-tree user is known to be
+affected by this one.  The page cache checks each folio with xas_reload()
+after taking a reference, and the other callers either hold the xa_lock or
+have no multi-index entries.
+
+xas_load() and xas_find() have the same problem with a split, in
+xas_descend().  That is not fixed here.
+
+Link: https://lore.kernel.org/b0bf98a720f546f69ae25ce7a9ebf702.3@linux-foundation.org
+[akpm@linux-foundation.org: keep advancing after a concurrent sibling store]
+[akpm@linux-foundation.org: retry if the entry was split during the lookup]
 Link: https://patch.msgid.link/20261127222110.3755894-1-heyheyco@gmail.com
 Fixes: b803b42823d0 ("xarray: Add XArray iterators")
 Signed-off-by: Qian Xiao <heyheyco@gmail.com>
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reported-by: Sashiko <sashiko-bot@kernel.org>
+Closes: https://lore.kernel.org/sashiko-outbox-239089@kernel.org
+Closes: https://lore.kernel.org/sashiko-outbox-248890@kernel.org
 Cc: Matthew Wilcox <willy@infradead.org>
 Cc: <stable@vger.kernel.org>
 
- include/linux/xarray.h |    3 ++-
- lib/xarray.c           |   24 +++++++++++++++++++-----
- 2 files changed, 21 insertions(+), 6 deletions(-)
+ include/linux/xarray.h |    3 +
+ lib/xarray.c           |   64 ++++++++++++++++++++++++++++++++++-----
+ 2 files changed, 59 insertions(+), 8 deletions(-)
 
 --- a/include/linux/xarray.h~xarray-fix-index-jumping-backwards-in-xas_find_marked
 +++ a/include/linux/xarray.h
@@ -48,7 +76,15 @@ Cc: <stable@vger.kernel.org>
  	xas->xa_offset = offset;
 --- a/lib/xarray.c~xarray-fix-index-jumping-backwards-in-xas_find_marked
 +++ a/lib/xarray.c
-@@ -1288,6 +1288,9 @@ void xas_pause(struct xa_state *xas)
+@@ -11,6 +11,7 @@
+ #include <linux/list.h>
+ #include <linux/slab.h>
+ #include <linux/xarray.h>
++#include <asm/barrier.h>
+ 
+ #include "radix-tree.h"
+ 
+@@ -1288,6 +1289,9 @@ void xas_pause(struct xa_state *xas)
  	if (xas_invalid(xas))
  		return;
  
@@ -58,7 +94,44 @@ Cc: <stable@vger.kernel.org>
  	xas->xa_node = XAS_RESTART;
  	if (node) {
  		unsigned long offset = xas->xa_offset;
-@@ -1500,6 +1503,14 @@ void *xas_find_marked(struct xa_state *x
+@@ -1450,6 +1454,36 @@ void *xas_find(struct xa_state *xas, uns
+ EXPORT_SYMBOL_GPL(xas_find);
+ 
+ /**
++ * xas_was_split() - Was the entry split while xas_find_marked() looked it up?
++ * @xas: XArray operation state.
++ *
++ * If xa_index is inside a multi-index entry, xas_find_marked() reads the
++ * sibling entry in xa_index's slot, sets xa_offset to the slot which that
++ * points to and reads the entry from there.  Under RCU the entry can be
++ * split between those two reads, and the slot at xa_offset then holds an
++ * entry which no longer includes xa_index.
++ *
++ * So read xa_index's slot again.  xas_split() writes that slot before it
++ * writes the slot at xa_offset and we read them in the other order.  If we
++ * read a new entry at xa_offset then we will see that xa_index's slot has
++ * changed too.
++ *
++ * Return: %true if xa_index's slot no longer points to xa_offset.
++ */
++static bool xas_was_split(const struct xa_state *xas)
++{
++	unsigned int offset = get_offset(xas->xa_index, xas->xa_node);
++
++	if (xas->xa_offset == offset)
++		return false;
++
++	/* Pairs with rcu_assign_pointer() in xas_split() */
++	smp_rmb();
++	return xa_entry(xas->xa, xas->xa_node, offset) !=
++			xa_mk_sibling(xas->xa_offset);
++}
++
++/**
+  * xas_find_marked() - Find the next marked entry in the XArray.
+  * @xas: XArray operation state.
+  * @max: Highest index to return.
+@@ -1500,6 +1534,14 @@ void *xas_find_marked(struct xa_state *x
  		xas->xa_offset = xas->xa_index >> xas->xa_node->shift;
  	}
  
@@ -73,7 +146,7 @@ Cc: <stable@vger.kernel.org>
  	while (xas->xa_index <= max) {
  		if (unlikely(xas->xa_offset == XA_CHUNK_SIZE)) {
  			xas->xa_offset = xas->xa_node->offset + 1;
-@@ -1512,14 +1523,14 @@ void *xas_find_marked(struct xa_state *x
+@@ -1512,14 +1554,14 @@ void *xas_find_marked(struct xa_state *x
  
  		if (!advance) {
  			entry = xa_entry(xas->xa, xas->xa_node, xas->xa_offset);
@@ -91,16 +164,27 @@ Cc: <stable@vger.kernel.org>
  			advance = false;
  			xas_move_index(xas, offset);
  			/* Mind the wrap */
-@@ -1537,6 +1548,8 @@ void *xas_find_marked(struct xa_state *x
+@@ -1533,10 +1575,17 @@ void *xas_find_marked(struct xa_state *x
+ 		entry = xa_entry(xas->xa, xas->xa_node, xas->xa_offset);
+ 		if (!entry && !(xa_track_free(xas->xa) && mark == XA_FREE_MARK))
  			continue;
- 		if (!xa_is_node(entry))
+-		if (xa_is_sibling(entry))
++		if (xa_is_sibling(entry)) {
++			advance = true;
+ 			continue;
+-		if (!xa_is_node(entry))
++		}
++		if (!xa_is_node(entry)) {
++			if (xas_was_split(xas))
++				return XA_RETRY_ENTRY;
  			return entry;
++		}
 +		if (xas->xa_offset != get_offset(xas->xa_index, xas->xa_node))
 +			return XA_RETRY_ENTRY;
  		xas->xa_node = xa_to_node(entry);
  		xas_set_offset(xas);
  	}
-@@ -2263,12 +2276,13 @@ void *xa_find_after(struct xarray *xa, u
+@@ -2263,12 +2312,13 @@ void *xa_find_after(struct xarray *xa, u
  		else
  			entry = xas_find(&xas, max);
  
