@@ -1,0 +1,52 @@
+From: Shakeel Butt <shakeel.butt@linux.dev>
+Subject: percpu_ref: defer the release function when the last put is in NMI
+Date: Fri, 04 Dec 2026 14:40:16 -0800
+
+The last put can happen in NMI, but release functions are not NMI safe. 
+css_release() calls queue_work().  obj_cgroup_release() takes a spinlock
+and frees memory.  If the NMI interrupted a holder of one of those locks
+on the same CPU, it deadlocks.
+
+This can happen on any architecture, for example:
+
+- A BPF tracing program in NMI drops the last reference to a removed
+  cgroup with bpf_cgroup_release().
+- free_pages_nolock() or kfree_nolock() in NMI drops the last reference
+  to the objcg of an offline memcg.
+- refill_stock() in NMI evicts a memcg stock slot that holds the last
+  reference to an offline memcg. drain_all_stock() can leave such slots
+  behind. This one doesn't happen on PREEMPT_RT, where the stocks are
+  not used in NMI.
+
+When the count drops to zero in NMI, add the ref to a per-CPU list and
+call its release function from irq_work.  The count is zero, so nobody can
+take a new reference in the meantime.  Puts outside NMI don't change, and
+the new check only runs when the count reaches zero.
+
+The list node shares memory with ->rcu, so struct percpu_ref_data does not
+grow.  This is safe because ->rcu is only used while switching to atomic
+mode, and the switch holds a reference while it uses ->rcu.
+
+A user that can drop its last reference in NMI must wait for the release
+function before it frees, reinitializes or resurrects the ref.  The
+kernel-doc now says so.  css and objcg refs already work this way.
+
+Backport note: this adds a call to irq_work_queue().  SLUB selects
+IRQ_WORK since commit af92793e52c3 ("slab: Introduce kmalloc_nolock() and
+kfree_nolock().").  Older kernels can be built without IRQ_WORK, so
+backports may need to enable it.
+
+Link: https://patch.msgid.link/20261204224016.325944-3-shakeel.butt@linux.dev
+Fixes: fda01efc6160 ("bpf: Enable cgroups to be used as kptrs")
+Fixes: e8d78dbd0199 ("mm, bpf: Use memcg in try_alloc_pages().")
+Signed-off-by: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Dennis Zhou <dennis@kernel.org>
+Cc: Tejun Heo <tj@kernel.org>
+Cc: Christoph Lameter <cl@gentwo.org>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Michal Hocko <mhocko@kernel.org>
+Cc: Roman Gushchin <roman.gushchin@linux.dev>
+Cc: Muchun Song <muchun.song@linux.dev>
+Cc: Alexei Starovoitov <ast@kernel.org>
+Cc: David Vernet <void@manifault.com>
+Cc: Vlastimil Babka <vbabka@kernel.org>
