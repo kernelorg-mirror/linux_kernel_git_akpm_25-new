@@ -1,0 +1,76 @@
+From: Shakeel Butt <shakeel.butt@linux.dev>
+Subject: kernfs: don't look for open files of directories when draining
+Date: Fri, 04 Dec 2026 13:10:30 -0800
+
+Patch series "kernfs: list directories without kernfs_rwsem".
+
+kernfs_fop_readdir() takes kernfs_rwsem for reading for each entry, and
+there is one kernfs_rwsem for the whole hierarchy.  So a listing of any
+cgroup directory waits whenever a writer anywhere in cgroupfs holds the
+lock or waits for it, for example a mkdir that is preempted with the
+lock held.  Monitors such as oomd and below list cgroup directories all
+the time.  In a week of data from our 6.16 fleet, on 92% of the hosts
+where oomd or below got stuck in a kernfs read, it was in
+kernfs_fop_readdir().
+
+This series lets readdir run under RCU with a sequence count in each
+directory.  Writers keep kernfs_rwsem, and a listing step falls back to
+it only if the directory keeps changing under it.
+
+It is one step toward kernfs readers that never wait for writers.
+Andrew is working on another: keeping kernfs path walks in RCU walk,
+with lockless permission checks.  The two do not depend on each other
+and apply together.
+
+Patch 1 fixes a type confusion in kernfs_drain() that patch 2's layout
+change would otherwise turn into an oops on lockdep kernels.  Patch 2
+adds the sequence count.  Patch 3 lists without the lock.
+
+In a 16 CPU VM, with 8 tasks listing cgroup directories of 36 entries
+(ranges over two or three runs):
+
+                                           before         after
+  with a SCHED_IDLE mkdir/rmdir loop sharing a CPU with a busy loop:
+    slowest listing                    205-271 ms     0.19-0.86 ms
+    listings per second                  48k-51k     1.26M-1.28M
+  with 4 mkdir/rmdir loops:
+    listings per second                  96k-98k     1.26M-1.27M
+    mkdir+rmdir pairs per second         280-285       7.2k-7.4k
+
+15 tasks listing one directory with no writers went from 157k-172k to
+549k-690k listings per second.  Listing /sys/class/net in the root
+namespace, which skips 1000 devices in other namespaces, went from
+20k-21k to 29k-30k per second.
+
+Tested with the kernfs and cgroup selftests, and with listings checked
+for missing and repeated entries while cgroup files, cgroups and network
+devices are added, removed, renamed and moved between network
+namespaces, on lockdep, KASAN and KCSAN kernels, and on a kernel that
+takes the fallback for every step.  Listings of a few sysfs and cgroupfs
+directories are the same, in the same order, before and after.
+
+The series is on vfs-7.5.kernfs.
+
+
+This patch (of 3):
+
+kernfs_drain() calls kernfs_should_drain_open_files() for every node it
+removes, directories and symlinks included, and that reads
+kn->attr.open from the node's union.  For a directory, the field
+overlaps dir.children.rb_node, which is NULL by the time a directory is
+drained, as its children are removed first.  So it works, but only
+because of how kernfs_elem_dir is laid out.  The next patch adds a
+sequence count to it, and with lockdep, attr.open then overlaps data
+that is not zero.
+
+Only files have open nodes.  Check the type first.
+
+Link: https://lore.kernel.org/20261204211034.3436390-1-shakeel.butt@linux.dev
+Link: https://patch.msgid.link/20261204211034.3436390-2-shakeel.butt@linux.dev
+Signed-off-by: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Christian Brauner <brauner@kernel.org>
+Cc: Greg Kroah-Hartman <gregkh@linuxfoundation.org>
+Cc: Tejun Heo <tj@kernel.org>
+Cc: Ian Kent <raven@themaw.net>
+Cc: Jori Koolstra <jkoolstra@xs4all.nl>
+Cc: T.J. Mercier <tjmercier@google.com>

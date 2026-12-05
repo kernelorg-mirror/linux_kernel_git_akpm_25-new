@@ -1,0 +1,54 @@
+From: Shakeel Butt <shakeel.butt@linux.dev>
+Subject: kernfs: list directories without kernfs_rwsem
+Date: Fri, 04 Dec 2026 13:10:32 -0800
+
+kernfs_fop_readdir() takes kernfs_rwsem for reading for each entry.
+There is one kernfs_rwsem for the whole hierarchy, so a listing of any
+cgroup directory waits whenever a writer anywhere in cgroupfs holds the
+lock or waits for it, for example a mkdir that is preempted with the
+lock held.  Monitors such as oomd and below list cgroup directories all
+the time.
+
+List under RCU instead, retrying on the directory's sequence count:
+
+ - Each step searches down the tree for the first visible entry after
+   the last one listed, and copies its name, ino, type and hash in the
+   same read section.  rb_next() is not used, as it follows parent
+   pointers, which are not safe to follow without the lock.
+ - The cursor pinned when dir_emit() fails is used only if it is still
+   in the directory under its current key, which also shows that the
+   key was read consistently.
+ - A found entry is pinned with atomic_inc_not_zero().  If its count is
+   already zero, it has been unlinked and is being freed, and the
+   listing goes on after it.
+ - If the directory keeps changing, a step takes kernfs_rwsem after a
+   few attempts, so that a listing always makes progress.
+
+The listing shows the same entries in the same order as before.
+Skipping k hidden entries, dying ones or other namespaces', now takes k
+searches, O(k log n) instead of O(k).
+
+A lockless listing may read an entry's namespace up to an RCU grace
+period after the entry is removed or renamed into another namespace.
+That is safe for network namespaces, the only namespaces kernfs has:
+cleanup_net() frees a namespace only in a later run, after the
+synchronize_rcu() in ops_undo_list().
+
+In a 16 CPU VM, 8 tasks listed cgroup directories of 36 entries while
+a mkdir and rmdir loop ran at SCHED_IDLE on a CPU shared with a busy
+loop, so that it was often preempted with the lock held.  The slowest
+listing went from 271 ms to 188 us, and listings per second from 51k to
+1.26M.  With 4 mkdir and rmdir loops at normal priority instead, the
+readers went from 97k to 1.26M listings per second, and the writers
+from 284 to 7440 mkdir and rmdir pairs per second.  Listing
+/sys/class/net in the root namespace, which skips 1000 devices in other
+namespaces, went from 20.5k to 29.6k listings per second.
+
+Link: https://patch.msgid.link/20261204211034.3436390-4-shakeel.butt@linux.dev
+Signed-off-by: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Christian Brauner <brauner@kernel.org>
+Cc: Greg Kroah-Hartman <gregkh@linuxfoundation.org>
+Cc: Tejun Heo <tj@kernel.org>
+Cc: Ian Kent <raven@themaw.net>
+Cc: Jori Koolstra <jkoolstra@xs4all.nl>
+Cc: T.J. Mercier <tjmercier@google.com>
