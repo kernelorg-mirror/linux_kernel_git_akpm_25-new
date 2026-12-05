@@ -1,0 +1,159 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: block: clear the queue's disk pointer in del_gendisk()
+Date: Fri, 04 Dec 2026 09:34:29 -0800
+
+SCSI passthrough requests (SG_IO through sg or bsg) can use a gendisk
+which is being released or has been freed.  This is from reading the
+code; it has not been observed.
+
+sg and bsg hold no reference on the gendisk.  When sd is unbound,
+del_gendisk() lets passthrough requests into the queue again, and
+q->disk keeps pointing at the deleted gendisk until disk_release() clears
+it.  A request holds q_usage_counter and nothing else, and
+disk_release() does not wait for that.  So whatever a request reaches
+through rq->q->disk can be torn down or freed under it:
+
+- blk_rq_map_bio_alloc() gives the passthrough bio the deleted disk's
+  part0.  When iostats_passthrough is enabled for the queue,
+  blk_account_io_start() and blk_account_io_done() update the I/O
+  statistics of that block device, which is freed with the gendisk.
+- The block tracepoints read disk_devt(rq->q->disk).
+- scmd_name() and scmd_dbg() read the disk's name.
+- usb-storage's last sector hack reads the scsi_disk through the disk's
+  private_data.
+
+The same requests see a NULL q->disk when no upper-level driver is
+bound, so all of the above handle NULL.
+
+Clear q->disk in del_gendisk() when the disk does not own the queue.
+The queue is frozen at that point: every request which could have seen
+the disk has completed, and a request which enters after the unfreeze
+sees NULL for its whole life.
+
+A disk which is released without having been added does not go through
+del_gendisk().  disk_release() takes such a disk off the queue in the
+same way, with the queue frozen, before it tears anything down.
+
+Disks which own their queue are not changed: nothing can enter their
+queue after del_gendisk().
+
+For commands which are sent after the unbind, SCSI log messages no
+longer carry the deleted disk's name and block trace events show device
+0,0, as they do when no upper-level driver is bound.
+
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Jens Axboe <axboe@kernel.dk>
+Cc: Christoph Hellwig <hch@lst.de>
+Cc: Ming Lei <ming.lei@redhat.com>
+Cc: Keith Busch <kbusch@kernel.org>
+Cc: James E.J. Bottomley <James.Bottomley@HansenPartnership.com>
+Cc: Martin K. Petersen <mkp@kernel.org>
+---
+Testing: none.  Not compiled, not booted.  Applies after
+block-dont-defer-the-fput-in-disk_scan_partitions.patch and
+block-preserve-rebound-queue-disk.patch (patch --dry-run).
+
+Before merging:
+
+- No Fixes: tag, because there is no single commit.  d0d1d522316e
+  ("blk-map: provide the bdev to bio if one exists") added the bio's
+  bdev; the other readers go back to f3fa33acca9f ("block: remove the
+  ->rq_disk field in struct request").
+- Depends on block-preserve-rebound-queue-disk.patch: once q->disk is
+  cleared this early, only that patch's queue flag keeps the next
+  gendisk away until disk_release() is done.
+- Changed in this respin: only the line numbers of the block/genhd.c
+  hunks, which moved down by nine because
+  block-dont-defer-the-fput-in-disk_scan_partitions.patch now goes
+  first.
+- The risk is a reader of q->disk which I missed and which does not
+  expect NULL after del_gendisk().  I went through block/, drivers/scsi
+  and usb-storage.  A dm-multipath path whose sd is unbound would now
+  oops in blk_rq_prep_clone(); today it gets as far as
+  scsi_prepare_cmd() and oopses on the missing driver.
+
+FOR THE TESTING CHAT
+
+Kernels and setup as in block-preserve-rebound-queue-disk.patch.  SG is
+sdb's sg node (lsscsi -g).
+
+  echo 1 > /sys/kernel/tracing/events/block/enable
+  exec 3</dev/sdb
+  echo $H > /sys/bus/scsi/drivers/sd/unbind
+  ( exec 3<&-
+    while :; do sg_raw -r 4096 $SG 28 00 00 00 00 00 00 00 08 00 \
+        >/dev/null 2>&1 || echo FAIL; done ) &
+  sleep 1; exec 3<&-; sleep 5; kill %1
+  echo $H > /sys/bus/scsi/drivers/sd/bind
+
+B: no FAIL, no report, and the bind works.
+A: a KASAN use-after-free is possible when fd 3 is closed, but only by
+chance.  Widen it on A by sleeping in bio_copy_user_iov() after
+blk_rq_map_bio_alloc().
+
+Flag: on B, any oops (a NULL dereference would be a q->disk reader which
+I missed), KASAN or lockdep report, or FAIL.
+
+ block/genhd.c |   29 +++++++++++++++++++++++++----
+ 1 file changed, 25 insertions(+), 4 deletions(-)
+
+--- a/block/genhd.c~block-clear-the-queues-disk-pointer-in-del_gendisk
++++ a/block/genhd.c
+@@ -781,11 +781,17 @@ static void __del_gendisk(struct gendisk
+ 	/*
+ 	 * If the disk does not own the queue, allow using passthrough requests
+ 	 * again.  Else leave the queue frozen to fail all I/O.
++	 *
++	 * Passthrough requests look at q->disk.  Clear it while the queue is
++	 * still frozen: every request which saw this disk has finished, and
++	 * no later one will see it.
+ 	 */
+-	if (!test_bit(GD_OWNS_QUEUE, &disk->state))
++	if (!test_bit(GD_OWNS_QUEUE, &disk->state)) {
++		q->disk = NULL;
+ 		__blk_mq_unfreeze_queue(q, true);
+-	else if (queue_is_mq(q))
++	} else if (queue_is_mq(q)) {
+ 		blk_mq_exit_queue(q);
++	}
+ 
+ 	if (start_drain)
+ 		blk_unfreeze_release_lock(q);
+@@ -1290,10 +1296,24 @@ static const struct attribute_group *dis
+ static void disk_release(struct device *dev)
+ {
+ 	struct gendisk *disk = dev_to_disk(dev);
++	struct request_queue *q = disk->queue;
++	unsigned int memflags;
+ 
+ 	might_sleep();
+ 	WARN_ON_ONCE(disk_live(disk));
+ 
++	/*
++	 * del_gendisk() took an added disk off a queue which it does not own.
++	 * A disk which was never added is still there, and passthrough
++	 * requests can see it.  Take it off in the same way, before the
++	 * things which they can reach through q->disk are torn down.
++	 */
++	if (!test_bit(GD_OWNS_QUEUE, &disk->state) && q->disk == disk) {
++		memflags = blk_mq_freeze_queue(q);
++		q->disk = NULL;
++		blk_mq_unfreeze_queue(q, memflags);
++	}
++
+ 	blk_trace_remove(disk->queue);
+ 
+ 	/*
+@@ -1322,8 +1342,9 @@ static void disk_release(struct device *
+ 	xa_destroy(&disk->part_tbl);
+ 
+ 	kobject_put(&disk->queue_kobj);
+-	disk->queue->disk = NULL;
+-	if (!test_bit(GD_OWNS_QUEUE, &disk->state)) {
++	if (test_bit(GD_OWNS_QUEUE, &disk->state)) {
++		disk->queue->disk = NULL;
++	} else {
+ 		/*
+ 		 * blk_mq_alloc_disk_for_queue() waits for this.  It must see
+ 		 * all of the above, hence clear_bit_unlock().
+_

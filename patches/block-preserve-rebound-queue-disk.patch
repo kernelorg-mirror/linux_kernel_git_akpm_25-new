@@ -1,0 +1,478 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: block: wait for the old gendisk's release when a queue is rebound
+Date: Fri, 04 Dec 2026 08:31:56 -0800
+
+Patch series "block: fix gendisk release when the queue outlives the
+disk".
+
+A SCSI device's request_queue lives as long as the device.  sd and sr
+attach a gendisk to it when they bind and take the gendisk away when they
+unbind, and the queue can then get another gendisk.  The old gendisk is
+released when its last reference is dropped, which can be long after
+del_gendisk().  Four things go wrong around that release.
+
+Patch 1 fixes an oops in sd when the driver is bound again before the
+old gendisk was released.  Unbinding and binding sd through sysfs while
+the old disk is still open or mounted is enough.
+
+Patch 2 stops SCSI passthrough requests (sg, bsg) from using a gendisk
+which is being released.
+
+Patch 3 fixes a use-after-free and double free of the queue's
+blk-throttle data when a queue which had a throttle limit gets a second
+gendisk.
+
+Patch 4 fixes a use-after-free of the gendisk's queue kobject with
+CONFIG_DEBUG_KOBJECT_RELEASE=y.
+
+Patch 1 comes from the oops which it quotes, and patch 4 from the warning
+which it quotes.  The problems which patches 2 and 3 fix were found by
+reading the code and have not been observed.
+
+This patch (of 4):
+
+A kernel with CONFIG_DEBUG_TEST_DRIVER_REMOVE=y and
+CONFIG_DEBUG_KOBJECT_RELEASE=y oopsed while sd was probing a disk for the
+second time:
+
+[   25.318437][  T220] BUG: kernel NULL pointer dereference, address: 00000000000000a0
+[   25.318761][  T220] #PF: supervisor read access in kernel mode
+[   25.318761][  T220] #PF: error_code(0x0000) - not-present page
+[   25.318761][  T220] PGD 0 P4D 0 
+[   25.318761][  T220] Oops: Oops: 0000 [#1] SMP NOPTI
+[   25.318761][  T220] CPU: 1 UID: 0 PID: 220 Comm: kworker/u17:7 Tainted: G        W           7.4.0-rc4 #144 PREEMPT(full)  3374b7a8f8c14cecb56ced4c6c901311a9217ef7
+[   25.318761][  T220] Tainted: [W]=WARN
+[   25.318761][  T220] Hardware name: QEMU Standard PC (Q35 + ICH9, 2009), BIOS 1.16.3-debian-1.16.3-2 04/01/2014
+[   25.318761][  T220] Workqueue: async async_run_entry_fn
+[   25.318761][  T220] RIP: 0010:sd_setup_read_write_cmnd+0x4a/0xc40
+[   25.318761][  T220] Code: fe 48 8b 83 f0 fe ff ff bf 3f 00 00 00 48 8b 0b 48 8b 80 28 01 00 00 44 8b b1 e4 00 00 00 48 89 0c 24 45 0f bd ee 41 83 ed 09 <48> 8b 80 a0 00 00 00 44 89 ee 48 89 44 24 08 48 8b 83 20 ff ff ff
+[   25.318761][  T220] RSP: 0018:ffffc900050df490 EFLAGS: 00010246
+[   25.318761][  T220] RAX: 0000000000000000 RBX: ffff888105362e10 RCX: ffff888104e3a000
+[   25.318761][  T220] RDX: 0000000000000000 RSI: 0000000000000000 RDI: 000000000000003f
+[   25.318761][  T220] RBP: 0000000000000000 R08: 0000000000000000 R09: 0000000000000000
+[   25.318761][  T220] R10: 0000000000000000 R11: 0000000000000000 R12: 0000000000000000
+[   25.318761][  T220] R13: 0000000000000000 R14: 0000000000000200 R15: ffff888105362f38
+[   25.318761][  T220] FS:  0000000000000000(0000) GS:ffff8881f2688000(0000) knlGS:0000000000000000
+[   25.318761][  T220] CS:  0010 DS: 0000 ES: 0000 CR0: 0000000080050033
+[   25.318761][  T220] CR2: 00000000000000a0 CR3: 00000000060a6000 CR4: 0000000000350ef0
+[   25.318761][  T220] DR0: ffffffff8ac86704 DR1: 0000000000000000 DR2: 0000000000000000
+[   25.318761][  T220] DR3: 0000000000000000 DR6: 00000000ffff0ff0 DR7: 0000000000000600
+[   25.318761][  T220] Call Trace:
+[   25.318761][  T220]  <TASK>
+[   25.318761][  T220]  ? rcu_is_watching+0x13/0x80
+[   25.318761][  T220]  ? __raw_spin_unlock_irqrestore+0x46/0xc0
+[   25.318761][  T220]  ? __raw_spin_unlock_irqrestore+0x46/0xc0
+[   25.318761][  T220]  ? trace_preempt_enable+0x5f/0x100
+[   25.318761][  T220]  ? trace_preempt_on+0x2c/0x40
+[   25.318761][  T220]  sd_init_command+0xc3/0x580
+[   25.318761][  T220]  ? do_init_timer+0x6f/0xc0
+[   25.318761][  T220]  scsi_prepare_cmd+0x200/0x300
+[   25.318761][  T220]  scsi_queue_rq+0x723/0xec0
+[   25.318761][  T220]  __blk_mq_issue_directly+0x57/0x100
+[   25.318761][  T220]  blk_mq_try_issue_directly+0x12c/0x200
+[   25.318761][  T220]  blk_mq_submit_bio+0xcdb/0x1000
+[   25.318761][  T220]  __submit_bio+0x3a/0x180
+[   25.318761][  T220]  submit_bio_noacct_nocheck+0x174/0x200
+[   25.318761][  T220]  submit_bio_noacct+0x217/0x900
+[   25.318761][  T220]  ? __pfx_bh_end_async_read+0x40/0x40
+[   25.318761][  T220]  __bh_submit+0x384/0x400
+[   25.318761][  T220]  block_read_full_folio+0x2e1/0x4c0
+[   25.318761][  T220]  ? __pfx_blkdev_get_block+0x40/0x40
+[   25.318761][  T220]  ? const_folio_flags+0x45/0xc0
+[   25.318761][  T220]  ? __pfx_blkdev_read_folio+0x40/0x40
+[   25.318761][  T220]  filemap_read_folio+0xb8/0x200
+[   25.318761][  T220]  ? __pfx_blkdev_read_folio+0x40/0x40
+[   25.318761][  T220]  do_read_cache_folio+0x1fd/0x4c0
+[   25.318761][  T220]  read_part_sector+0x5e/0x180
+[   25.318761][  T220]  adfspart_check_ICS+0x4c/0x480
+[   25.318761][  T220]  ? check_partition+0x8f/0x5c0
+[   25.318761][  T220]  ? __pfx_adfspart_check_ICS+0x40/0x40
+[   25.318761][  T220]  check_partition+0x2cd/0x5c0
+[   25.318761][  T220]  blk_add_partitions+0x6f/0x580
+[   25.318761][  T220]  bdev_disk_changed+0x1c3/0x2c0
+[   25.318761][  T220]  blkdev_get_whole+0xad/0x1c0
+[   25.318761][  T220]  bdev_open+0x4c8/0x640
+[   25.318761][  T220]  bdev_file_open_by_dev+0x18e/0x200
+[   25.318761][  T220]  disk_scan_partitions+0xc4/0x200
+[   25.318761][  T220]  add_disk_fwnode+0x1a1/0x1c0
+[   25.318761][  T220]  sd_probe+0x513/0x980
+[   25.318761][  T220]  ? __pfx_sd_probe+0x40/0x40
+[   25.318761][  T220]  scsi_bus_probe+0x3c/0x80
+[   25.318761][  T220]  ? __pfx_scsi_bus_probe+0x40/0x40
+[   25.318761][  T220]  call_driver_probe+0x35/0x180
+[   25.318761][  T220]  really_probe+0x2c2/0x600
+[   25.318761][  T220]  ? process_one_work+0x865/0xac0
+[   25.318761][  T220]  __driver_probe_device+0x164/0x2c0
+[   25.318761][  T220]  driver_probe_device+0x2d/0x100
+[   25.318761][  T220]  __device_attach_driver+0x198/0x240
+[   25.318761][  T220]  ? __pfx___device_attach_driver+0x40/0x40
+[   25.318761][  T220]  bus_for_each_drv+0xd9/0x140
+[   25.318761][  T220]  __device_attach_async_helper+0x161/0x200
+[   25.318761][  T220]  async_run_entry_fn+0x40/0x200
+[   25.318761][  T220]  process_one_work+0x8a8/0xac0
+[   25.318761][  T220]  ? process_one_work+0x865/0xac0
+[   25.318761][  T220]  ? process_one_work+0x865/0xac0
+[   25.318761][  T220]  worker_thread+0x2c2/0x5c0
+[   25.318761][  T220]  ? __pfx_worker_thread+0x40/0x40
+[   25.318761][  T220]  kthread+0x169/0x1c0
+[   25.318761][  T220]  ? __pfx_kthread+0x40/0x40
+[   25.318761][  T220]  ret_from_fork+0x46d/0x540
+[   25.318761][  T220]  ? __pfx_kthread+0x40/0x40
+[   25.318761][  T220]  ret_from_fork_asm+0x22/0x80
+[   25.318761][  T220]  </TASK>
+[   25.318761][  T220] Modules linked in:
+[   25.318761][  T220] kgdbts: BP mismatch ffffffff835b390a expected ffffffff816a8dc0
+[   25.318761][  T220] ------------[ cut here ]------------
+[   25.318761][  T220] WARNING: drivers/misc/kgdbts.c:330 at check_and_rewind_pc+0x126/0x180, CPU#1: kworker/u17:7/220
+[   25.318761][  T220] Modules linked in:
+[   25.318761][  T220] CPU: 1 UID: 0 PID: 220 Comm: kworker/u17:7 Tainted: G        W           7.4.0-rc4 #144 PREEMPT(full)  3374b7a8f8c14cecb56ced4c6c901311a9217ef7
+[   25.318761][  T220] Tainted: [W]=WARN
+[   25.318761][  T220] Hardware name: QEMU Standard PC (Q35 + ICH9, 2009), BIOS 1.16.3-debian-1.16.3-2 04/01/2014
+[   25.318761][  T220] Workqueue: async async_run_entry_fn
+[   25.318761][  T220] RIP: 0010:check_and_rewind_pc+0x126/0x180
+[   25.318761][  T220] Code: d8 5b 5d 41 5c 41 5d 31 d2 31 f6 31 ff e9 b2 d5 33 01 e8 6d f2 4e fe 48 89 ea 48 89 de 48 c7 c7 60 3d c1 85 e8 db 87 32 fe 90 <0f> 0b 90 bb 01 00 00 00 e8 4d f2 4e fe 89 d8 5b 5d 41 5c 41 5d 31
+[   25.318761][  T220] RSP: 0018:ffffc900050defc8 EFLAGS: 00010046
+[   25.318761][  T220] RAX: 000000000000003e RBX: ffffffff835b390a RCX: 0000000000000000
+[   25.318761][  T220] RDX: 0000000000000000 RSI: 0000000000000000 RDI: 0000000000000000
+[   25.318761][  T220] RBP: ffffffff816a8dc0 R08: 0000000000000000 R09: 0000000000000000
+[   25.318761][  T220] R10: 0000000000000000 R11: 0000000000000000 R12: 00000000ffffffff
+[   25.318761][  T220] R13: ffffffff816a8dc1 R14: ffffc900050df140 R15: 0000000000000000
+[   25.318761][  T220] FS:  0000000000000000(0000) GS:ffff8881f2688000(0000) knlGS:0000000000000000
+[   25.318761][  T220] CS:  0010 DS: 0000 ES: 0000 CR0: 0000000080050033
+[   25.318761][  T220] CR2: 00000000000000a0 CR3: 00000000060a6000 CR4: 0000000000350ef0
+[   25.318761][  T220] DR0: ffffffff8ac86704 DR1: 0000000000000000 DR2: 0000000000000000
+[   25.318761][  T220] DR3: 0000000000000000 DR6: 00000000ffff0ff0 DR7: 0000000000000400
+[   25.318761][  T220] Call Trace:
+[   25.318761][  T220]  <TASK>
+[   25.318761][  T220]  ? __pfx_check_and_rewind_pc+0x40/0x40
+[   25.318761][  T220]  validate_simple_test+0x46/0x1c0
+[   25.318761][  T220]  ? __pfx_validate_simple_test+0x40/0x40
+[   25.318761][  T220]  run_simple_test+0x3ac/0x500
+[   25.318761][  T220]  ? __pfx_run_simple_test+0x40/0x40
+[   25.318761][  T220]  kgdbts_put_char+0x2d/0x40
+[   25.318761][  T220]  put_packet+0xd9/0x1c0
+[   25.318761][  T220]  gdb_serial_stub+0x2d4/0xe80
+[   25.318761][  T220]  ? kgdb_arch_remove_breakpoint+0x44/0xc0
+[   25.318761][  T220]  kgdb_cpu_enter+0x8e8/0x1300
+[   25.318761][  T220]  ? kgdb_cpu_enter+0xe0/0x1300
+[   25.318761][  T220]  kgdb_handle_exception+0x128/0x180
+[   25.318761][  T220]  __kgdb_notify+0x63/0x180
+[   25.318761][  T220]  kgdb_notify+0x4c/0x100
+[   25.318761][  T220]  notifier_call_chain+0x6c/0x300
+[   25.318761][  T220]  atomic_notifier_call_chain+0x76/0x240
+[   25.318761][  T220]  notify_die+0x7b/0x180
+[   25.318761][  T220]  __die+0x50/0x80
+[   25.318761][  T220]  page_fault_oops+0xce/0x2c0
+[   25.318761][  T220]  do_user_addr_fault+0x8a3/0x1140
+[   25.318761][  T220]  ? rcu_is_watching+0x13/0x80
+[   25.318761][  T220]  exc_page_fault+0x73/0x140
+[   25.318761][  T220]  asm_exc_page_fault+0x26/0x40
+[   25.318761][  T220] RIP: 0010:sd_setup_read_write_cmnd+0x4a/0xc40
+[   25.318761][  T220] Code: fe 48 8b 83 f0 fe ff ff bf 3f 00 00 00 48 8b 0b 48 8b 80 28 01 00 00 44 8b b1 e4 00 00 00 48 89 0c 24 45 0f bd ee 41 83 ed 09 <48> 8b 80 a0 00 00 00 44 89 ee 48 89 44 24 08 48 8b 83 20 ff ff ff
+[   25.318761][  T220] RSP: 0018:ffffc900050df490 EFLAGS: 00010246
+[   25.318761][  T220] RAX: 0000000000000000 RBX: ffff888105362e10 RCX: ffff888104e3a000
+[   25.318761][  T220] RDX: 0000000000000000 RSI: 0000000000000000 RDI: 000000000000003f
+[   25.318761][  T220] RBP: 0000000000000000 R08: 0000000000000000 R09: 0000000000000000
+[   25.318761][  T220] R10: 0000000000000000 R11: 0000000000000000 R12: 0000000000000000
+[   25.318761][  T220] R13: 0000000000000000 R14: 0000000000000200 R15: ffff888105362f38
+[   25.318761][  T220]  ? rcu_is_watching+0x13/0x80
+[   25.318761][  T220]  ? __raw_spin_unlock_irqrestore+0x46/0xc0
+[   25.318761][  T220]  ? __raw_spin_unlock_irqrestore+0x46/0xc0
+[   25.318761][  T220]  ? trace_preempt_enable+0x5f/0x100
+[   25.318761][  T220]  ? trace_preempt_on+0x2c/0x40
+[   25.318761][  T220]  sd_init_command+0xc3/0x580
+[   25.318761][  T220]  ? do_init_timer+0x6f/0xc0
+[   25.318761][  T220]  scsi_prepare_cmd+0x200/0x300
+[   25.318761][  T220]  scsi_queue_rq+0x723/0xec0
+[   25.318761][  T220]  __blk_mq_issue_directly+0x57/0x100
+[   25.318761][  T220]  blk_mq_try_issue_directly+0x12c/0x200
+[   25.318761][  T220]  blk_mq_submit_bio+0xcdb/0x1000
+[   25.318761][  T220]  __submit_bio+0x3a/0x180
+[   25.318761][  T220]  submit_bio_noacct_nocheck+0x174/0x200
+[   25.318761][  T220]  submit_bio_noacct+0x217/0x900
+[   25.318761][  T220]  ? __pfx_bh_end_async_read+0x40/0x40
+[   25.318761][  T220]  __bh_submit+0x384/0x400
+[   25.318761][  T220]  block_read_full_folio+0x2e1/0x4c0
+[   25.318761][  T220]  ? __pfx_blkdev_get_block+0x40/0x40
+[   25.318761][  T220]  ? const_folio_flags+0x45/0xc0
+[   25.318761][  T220]  ? __pfx_blkdev_read_folio+0x40/0x40
+[   25.318761][  T220]  filemap_read_folio+0xb8/0x200
+[   25.318761][  T220]  ? __pfx_blkdev_read_folio+0x40/0x40
+[   25.318761][  T220]  do_read_cache_folio+0x1fd/0x4c0
+[   25.318761][  T220]  read_part_sector+0x5e/0x180
+[   25.318761][  T220]  adfspart_check_ICS+0x4c/0x480
+[   25.318761][  T220]  ? check_partition+0x8f/0x5c0
+[   25.318761][  T220]  ? __pfx_adfspart_check_ICS+0x40/0x40
+[   25.318761][  T220]  check_partition+0x2cd/0x5c0
+[   25.318761][  T220]  blk_add_partitions+0x6f/0x580
+[   25.318761][  T220]  bdev_disk_changed+0x1c3/0x2c0
+[   25.318761][  T220]  blkdev_get_whole+0xad/0x1c0
+[   25.318761][  T220]  bdev_open+0x4c8/0x640
+[   25.318761][  T220]  bdev_file_open_by_dev+0x18e/0x200
+[   25.318761][  T220]  disk_scan_partitions+0xc4/0x200
+[   25.318761][  T220]  add_disk_fwnode+0x1a1/0x1c0
+[   25.318761][  T220]  sd_probe+0x513/0x980
+[   25.318761][  T220]  ? __pfx_sd_probe+0x40/0x40
+[   25.318761][  T220]  scsi_bus_probe+0x3c/0x80
+[   25.318761][  T220]  ? __pfx_scsi_bus_probe+0x40/0x40
+[   25.318761][  T220]  call_driver_probe+0x35/0x180
+[   25.318761][  T220]  really_probe+0x2c2/0x600
+[   25.318761][  T220]  ? process_one_work+0x865/0xac0
+[   25.318761][  T220]  __driver_probe_device+0x164/0x2c0
+[   25.318761][  T220]  driver_probe_device+0x2d/0x100
+[   25.318761][  T220]  __device_attach_driver+0x198/0x240
+[   25.318761][  T220]  ? __pfx___device_attach_driver+0x40/0x40
+[   25.318761][  T220]  bus_for_each_drv+0xd9/0x140
+[   25.318761][  T220]  __device_attach_async_helper+0x161/0x200
+[   25.318761][  T220]  async_run_entry_fn+0x40/0x200
+[   25.318761][  T220]  process_one_work+0x8a8/0xac0
+[   25.318761][  T220]  ? process_one_work+0x865/0xac0
+[   25.318761][  T220]  ? process_one_work+0x865/0xac0
+[   25.318761][  T220]  worker_thread+0x2c2/0x5c0
+[   25.318761][  T220]  ? __pfx_worker_thread+0x40/0x40
+[   25.318761][  T220]  kthread+0x169/0x1c0
+[   25.318761][  T220]  ? __pfx_kthread+0x40/0x40
+[   25.318761][  T220]  ret_from_fork+0x46d/0x540
+[   25.318761][  T220]  ? __pfx_kthread+0x40/0x40
+[   25.318761][  T220]  ret_from_fork_asm+0x22/0x80
+[   25.318761][  T220]  </TASK>
+[   25.318761][  T220] irq event stamp: 7710
+[   25.318761][  T220] hardirqs last  enabled at (7709): [<ffffffff817fe167>] __raw_spin_unlock_irqrestore+0x67/0xc0
+[   25.318761][  T220] hardirqs last disabled at (7710): [<ffffffff8481b169>] exc_page_fault+0x29/0x140
+[   25.318761][  T220] softirqs last  enabled at (7626): [<ffffffff816c2c1b>] __irq_exit_rcu+0x11b/0x1c0
+[   25.318761][  T220] softirqs last disabled at (7621): [<ffffffff816c2c1b>] __irq_exit_rcu+0x11b/0x1c0
+[   25.318761][  T220] ---[ end trace 0000000000000000 ]---
+
+The first option removes sd after the first probe and probes again.  The
+second delays the release of the first gendisk.  Neither is needed to
+get here: the release is just as late when root unbinds sd and binds it
+again through sysfs while the old disk is still open or mounted.  sr
+allocates its gendisk in the same way.
+
+The old gendisk's disk_release() ends with
+
+	disk->queue->disk = NULL;
+
+and __alloc_disk_node() does this for the new gendisk:
+
+	q->disk = disk;
+
+Nothing orders the two.  When the release comes second it clears the new
+gendisk's pointer, and sd dereferences rq->q->disk for every read and
+write.
+
+This is not the first trouble with a new gendisk which is set up before
+disk_release() has run for the old one.  Commit 3dbaacf6ab68
+("blk-cgroup: wait for blkcg cleanup before initializing new disk") [1]
+fixed sd probe failures by making blkcg_init_disk() wait, with
+wait_var_event(), until the old gendisk's blkcg state has been torn down.
+That wait does not help here.  It ends in the middle of disk_release(),
+before q->disk is cleared, which leaves a window.  And with
+CONFIG_BLK_CGROUP=n there is no wait at all, so a late release always
+clears the new pointer.  [2] proposes to move the blkcg wait to when the
+old blkgs have left the queue.  It does not order the two stores either.
+
+Do what [1] did, for all of disk_release() and in all configs.
+blk_mq_alloc_disk_for_queue() sets a new queue flag,
+QUEUE_FLAG_HAS_DISK, when it gives the queue a gendisk.  The end of
+disk_release() clears the flag and calls wake_up_var().  Before it
+allocates, blk_mq_alloc_disk_for_queue() waits with wait_var_event()
+until the flag is clear.  Its callers are the probe functions of sd and
+sr, which hold the device lock, so two allocations for one queue cannot
+race with each other.
+
+The wait is not on q->disk itself because the next patch clears q->disk
+earlier, in del_gendisk().
+
+The rest of disk_release()'s work on the queue (blk_trace_remove(), the
+blkcg and blk-throttle teardown) now also finishes before the next
+gendisk is set up.
+
+A bind now sleeps, uninterruptibly, until the old gendisk has been
+released.  If a filesystem is still mounted on the old disk that is
+until it is unmounted.  CONFIG_BLK_CGROUP=y kernels have slept in
+blkcg_init_disk() in the same way since [1].
+
+The bind never returns when the task which binds has the old disk open
+itself, because it then waits for a release which only it can cause.
+This patch does not fix that.  CONFIG_BLK_CGROUP=y kernels hang like this
+today, in blkcg_init_disk().  With this patch the task sleeps in
+blk_mq_alloc_disk_for_queue() instead, and CONFIG_BLK_CGROUP=n kernels,
+which had the oops above, get the hang as well.
+
+Link: https://lore.kernel.org/20260311032837.2368714-1-ming.lei@redhat.com [1]
+Link: https://lore.kernel.org/20260818065823.753357-1-yukuai@kernel.org [2]
+Fixes: d152c682f03c ("block: add an explicit ->disk backpointer to the request_queue")
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Jens Axboe <axboe@kernel.dk>
+Cc: Christoph Hellwig <hch@lst.de>
+Cc: Ming Lei <ming.lei@redhat.com>
+Cc: Yu Kuai <yukuai@kernel.org>
+Cc: Tejun Heo <tj@kernel.org>
+Cc: Josef Bacik <josef@toxicpanda.com>
+Cc: James E.J. Bottomley <James.Bottomley@HansenPartnership.com>
+Cc: Martin K. Petersen <mkp@kernel.org>
+---
+Testing: none.  Not compiled, not booted.  This and the three block
+patches after it apply in order to mm-new d0d65ff2e433 on top of
+block-dont-defer-the-fput-in-disk_scan_partitions.patch (patch
+--dry-run); that is the only check.
+
+Before merging:
+
+- This replaces the cmpxchg() version of this file.  The Subject is new,
+  and your Signed-off-by is left off because the code is new.
+- Changed in this respin, changelog, notes and test plan only.
+  block-dont-defer-the-fput-in-disk_scan_partitions.patch now goes
+  before this patch and fixes the bind hang with
+  CONFIG_DEBUG_TEST_DRIVER_REMOVE=y.  So the changelog no longer
+  describes that hang, and testbot's hung task report moved, whole, to
+  that patch.  The code is unchanged: wait_var_event() and
+  wake_up_var(), no lockdep map.  The block/genhd.c hunk for
+  disk_release() moved down by nine lines.
+- Apply block-dont-defer-the-fput-in-disk_scan_partitions.patch first.
+  Without it this patch brings the bind hang with
+  CONFIG_DEBUG_TEST_DRIVER_REMOVE=y, which CONFIG_BLK_CGROUP=y kernels
+  have today, to CONFIG_BLK_CGROUP=n kernels.
+- The hang which is left: a task which binds while it has the old disk
+  open itself.  Nothing in this queue fixes that.  It would take a wait
+  which gives up.
+- A bind which sleeps for longer than hung_task_timeout_secs gets a hung
+  task report, as it already does in blkcg_init_disk().
+- The root_blkg wait in blkcg_init_disk() is now redundant.  Left alone.
+
+FOR THE TESTING CHAT
+
+Budget: 15 minutes for this patch and the three block patches after it.
+The cases are in the four patch files; if time runs short do them in
+patch order.  Run every
+case even if an earlier one fails, and check each result before the next
+step.
+
+Kernels, same config: x86-64 guest, a spare SCSI disk (sdb here, any
+HBA), CONFIG_KASAN=y, CONFIG_PROVE_LOCKING=y, CONFIG_BLK_CGROUP=y,
+CONFIG_BLK_DEV_THROTTLING=y, CONFIG_CHR_DEV_SG=y,
+CONFIG_DEBUG_KOBJECT_RELEASE=n, CONFIG_DEBUG_TEST_DRIVER_REMOVE=n.
+
+  A  mm-new d0d65ff2e433.  This is the control.
+  B  A plus block-dont-defer-the-fput-in-disk_scan_partitions.patch and
+     the four block patches after it.
+
+H is sdb's SCSI address (basename of /sys/block/sdb/device).
+
+Case 1, this patch.  The disk is held open by a separate process for
+five seconds.  The shell which binds must not have the disk open, so do
+not use "exec 3</dev/sdb" here and do not put the bind in the
+background:
+
+  sleep 5 </dev/sdb &
+  echo $H > /sys/bus/scsi/drivers/sd/unbind
+  echo $H > /sys/bus/scsi/drivers/sd/bind
+  wait
+  NEW=$(ls /sys/bus/scsi/devices/$H/block)
+  dd if=/dev/$NEW of=/dev/null bs=1M count=8 iflag=direct
+
+B: the bind returns when the sleep exits, about five seconds after it
+was started, and dd reads 8MB.
+A: the bind sleeps too (in blkcg_init_disk()) and usually passes; the
+window is the tail of disk_release() after blkg_destroy_all().  Widen it
+there on A, or build A and B with CONFIG_BLK_CGROUP=n: A's bind then
+returns at once and dd oopses in sd_setup_read_write_cmnd().
+
+If there is time, boot B with CONFIG_DEBUG_TEST_DRIVER_REMOVE=y and
+CONFIG_DEBUG_KOBJECT_RELEASE=y, the config which gave the oops.  Boot
+only.  A bind through sysfs on such a kernel is Case 1 of
+block-dont-defer-the-fput-in-disk_scan_partitions.patch.
+
+Flag: any oops, KASAN, lockdep or hung task report on B; a bind on B
+which has not returned ten seconds after the sleep exited.
+
+ block/blk-mq-debugfs.c |    1 +
+ block/blk-mq.c         |   16 ++++++++++++++++
+ block/genhd.c          |   11 +++++++++++
+ include/linux/blkdev.h |    1 +
+ 4 files changed, 29 insertions(+)
+
+--- a/block/blk-mq.c~block-preserve-rebound-queue-disk
++++ a/block/blk-mq.c
+@@ -30,6 +30,7 @@
+ #include <linux/blk-crypto.h>
+ #include <linux/part_stat.h>
+ #include <linux/sched/isolation.h>
++#include <linux/wait_bit.h>
+ 
+ #include <trace/events/block.h>
+ 
+@@ -4537,9 +4538,24 @@ struct gendisk *blk_mq_alloc_disk_for_qu
+ 
+ 	if (!blk_get_queue(q))
+ 		return NULL;
++
++	/*
++	 * A queue has one gendisk at a time.  The previous gendisk gives up
++	 * the queue at the end of disk_release(), which runs when the last
++	 * reference to that gendisk is dropped.  That can be long after
++	 * del_gendisk(), so wait for it.
++	 *
++	 * The caller is a driver's probe function and holds the device lock,
++	 * so nobody else is giving this queue a gendisk.
++	 */
++	wait_var_event(&q->queue_flags,
++		       !test_bit_acquire(QUEUE_FLAG_HAS_DISK, &q->queue_flags));
++
+ 	disk = __alloc_disk_node(q, NUMA_NO_NODE, lkclass);
+ 	if (!disk)
+ 		blk_put_queue(q);
++	else
++		blk_queue_flag_set(QUEUE_FLAG_HAS_DISK, q);
+ 	return disk;
+ }
+ EXPORT_SYMBOL(blk_mq_alloc_disk_for_queue);
+--- a/block/blk-mq-debugfs.c~block-preserve-rebound-queue-disk
++++ a/block/blk-mq-debugfs.c
+@@ -102,6 +102,7 @@ static const char *const blk_queue_flag_
+ 	QUEUE_FLAG_NAME(QOS_ENABLED),
+ 	QUEUE_FLAG_NAME(BIO_ISSUE_TIME),
+ 	QUEUE_FLAG_NAME(ZONED_QD1_WRITES),
++	QUEUE_FLAG_NAME(HAS_DISK),
+ };
+ #undef QUEUE_FLAG_NAME
+ 
+--- a/block/genhd.c~block-preserve-rebound-queue-disk
++++ a/block/genhd.c
+@@ -26,6 +26,7 @@
+ #include <linux/badblocks.h>
+ #include <linux/part_stat.h>
+ #include <linux/blktrace_api.h>
++#include <linux/wait_bit.h>
+ 
+ #include "blk-throttle.h"
+ #include "blk.h"
+@@ -1322,6 +1323,16 @@ static void disk_release(struct device *
+ 
+ 	kobject_put(&disk->queue_kobj);
+ 	disk->queue->disk = NULL;
++	if (!test_bit(GD_OWNS_QUEUE, &disk->state)) {
++		/*
++		 * blk_mq_alloc_disk_for_queue() waits for this.  It must see
++		 * all of the above, hence clear_bit_unlock().
++		 */
++		clear_bit_unlock(QUEUE_FLAG_HAS_DISK,
++				 &disk->queue->queue_flags);
++		smp_mb__after_atomic();
++		wake_up_var(&disk->queue->queue_flags);
++	}
+ 	blk_put_queue(disk->queue);
+ 
+ 	if (test_bit(GD_ADDED, &disk->state) && disk->fops->free_disk)
+--- a/include/linux/blkdev.h~block-preserve-rebound-queue-disk
++++ a/include/linux/blkdev.h
+@@ -682,6 +682,7 @@ enum {
+ 	QUEUE_FLAG_QOS_ENABLED,		/* qos is enabled */
+ 	QUEUE_FLAG_BIO_ISSUE_TIME,	/* record bio->issue_time_ns */
+ 	QUEUE_FLAG_ZONED_QD1_WRITES,	/* Limit zoned devices writes to QD=1 */
++	QUEUE_FLAG_HAS_DISK,		/* blk_mq_alloc_disk_for_queue() disk */
+ 	QUEUE_FLAG_MAX
+ };
+ 
+_

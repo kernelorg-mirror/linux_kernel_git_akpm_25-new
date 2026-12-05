@@ -1,0 +1,93 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: sched/kcov: suspend coverage through scheduler tracing
+Date: Fri, 04 Dec 2026 11:49:00 -0800
+
+A kernel with CONFIG_KCOV_SELFTEST=y can panic during boot:
+
+[    7.312115][    T1] Kernel panic - not syncing: kcov: interrupt selftest detected spurious coverage
+[    7.312894][    T1] CPU: 1 UID: 0 PID: 1 Comm: swapper/0 Not tainted 7.4.0-rc4 #3 PREEMPT(full)  4775ed3910acdd05b507540506225ea8bae64355
+[    7.312894][    T1] Hardware name: QEMU Standard PC (Q35 + ICH9, 2009), BIOS 1.16.3-debian-1.16.3-2 04/01/2014
+[    7.312894][    T1] Call Trace:
+[    7.312894][    T1]  <TASK>
+[    7.312894][    T1]  dump_stack_lvl+0x41/0x200
+[    7.312894][    T1]  vpanic+0x79a/0x880
+[    7.312894][    T1]  panic+0xd5/0x100
+[    7.312894][    T1]  ? __pfx_panic+0x40/0x40
+[    7.312894][    T1]  ? sched_clock+0x3a/0x80
+[    7.312894][    T1]  kcov_init+0x21f/0x240
+[    7.312894][    T1]  ? __pfx_kcov_init+0x40/0x40
+[    7.312894][    T1]  do_one_initcall+0x54/0x500
+[    7.312894][    T1]  do_initcalls+0x2f2/0x500
+[    7.312894][    T1]  kernel_init_freeable+0x2d0/0x440
+[    7.312894][    T1]  ? __pfx_kernel_init+0x40/0x40
+[    7.312894][    T1]  kernel_init+0x26/0x340
+[    7.312894][    T1]  ? __pfx_kernel_init+0x40/0x40
+[    7.312894][    T1]  ret_from_fork+0x577/0xa00
+[    7.312894][    T1]  ? __pfx_ret_from_fork+0x40/0x40
+[    7.312894][    T1]  ? update_task_stack+0x19/0x80
+[    7.312894][    T1]  ? __switch_to+0x887/0xf40
+[    7.312894][    T1]  ? __switch_to_asm+0x39/0x80
+[    7.312894][    T1]  ? __pfx_kernel_init+0x40/0x40
+[    7.312894][    T1]  ret_from_fork_asm+0x22/0x80
+[    7.312894][    T1]  </TASK>
+[    7.312894][    T1] Kernel Offset: disabled
+[    7.312894][    T1] ---[ end Kernel panic - not syncing: kcov: interrupt selftest detected spurious coverage ]---
+
+kernel/sched/ is built without KCOV instrumentation, but it calls code
+which is instrumented.  KCOV is only suspended for the outgoing task in
+prepare_task_switch(), late in __schedule().  Instrumented code which
+__schedule() calls before that is recorded as coverage of the task which
+is being switched out, also when that task was preempted by an
+interrupt.  In the failing boot it was sched_clock() and
+kvm_steal_clock().  The scheduler tracepoints at the top and the bottom
+of __schedule() are outside the suspended region too.
+
+As with the deferred hrtimer rearm, this is noise for everybody who
+collects coverage with KCOV, and the selftest turns it into a panic.
+
+Suspend KCOV for current at the top of __schedule(), before the entry
+tracepoint, and resume it after the exit tracepoint.
+finish_task_switch() resumes coverage for the task which was switched
+in, so suspend it again when context_switch() returns.
+finish_task_switch() still resumes coverage for a newly forked task,
+which does not return through __schedule().
+
+Karl Mehltretter found this and posted a fix first, as patch 4/6 of his
+series "kcov: Keep timer and scheduler noise out of task coverage"
+[1][2].  There the selftest failed on arch_scale_cpu_capacity() with an
+x86_64 defconfig under QEMU.  His patch pauses KCOV across __schedule()
+with kcov_pause_scope(), which patch 2/6 of that series ("kcov: Add a
+kcov_pause guard") adds.  This patch uses the existing KCOV_IN_CTXSW
+bit.  Patches 5/6 and 6/6 of his series also pause KCOV in
+try_to_wake_up() and in wake_up_new_task().  This patch does not do
+that.
+
+Reproduced with CONFIG_KCOV=y, CONFIG_KCOV_SELFTEST=y,
+CONFIG_TRACEPOINTS=y and CONFIG_SCHED_TRACER=y, booting with
+trace_event=workqueue:workqueue_queue_work.
+
+Link: https://lore.kernel.org/20261107131710.89264-1-kmehltretter@gmail.com [1]
+Link: https://lore.kernel.org/20261107131710.89264-5-kmehltretter@gmail.com [2]
+Reported-by: Karl Mehltretter <kmehltretter@gmail.com>
+Closes: https://lore.kernel.org/20261107131710.89264-5-kmehltretter@gmail.com
+Cc: Andrey Konovalov <andreyknvl@gmail.com>
+Cc: Alexander Potapenko <glider@google.com>
+Cc: Dmitry Vyukov <dvyukov@google.com>
+Cc: Ingo Molnar <mingo@redhat.com>
+Cc: Peter Zijlstra <peterz@infradead.org>
+Cc: Juri Lelli <juri.lelli@redhat.com>
+Cc: Vincent Guittot <vincent.guittot@linaro.org>
+Cc: Dietmar Eggemann <dietmar.eggemann@arm.com>
+Cc: Steven Rostedt <rostedt@goodmis.org>
+Cc: Ben Segall <bsegall@google.com>
+Cc: Mel Gorman <mgorman@suse.de>
+Cc: Valentin Schneider <vschneid@redhat.com>
+Cc: K Prateek Nayak <kprateek.nayak@amd.com>
+---
+The code is testbot's sched-kcov-suppress-sched-switch-tracing.patch,
+unchanged.  The changelog was rewritten.  The references to Karl
+Mehltretter's series and the Reported-by tag were added.  I added the
+Reported-by tag to give Karl credit; drop it if that is not the attribution
+you want.  Apply after
+hrtimer-suppress-kcov-coverage-during-deferred-rearm.patch.  Not compiled
+here.

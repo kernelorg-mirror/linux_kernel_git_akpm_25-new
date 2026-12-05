@@ -1,0 +1,168 @@
+From: Shakeel Butt <shakeel.butt@linux.dev>
+Subject: cgroup: don't lose a task in css_task_iter when a migration fails
+Date: Fri, 04 Dec 2026 10:40:30 -0800
+
+Patch series "cgroup: don't hold cgroup_mutex for cgroup.kill and
+cgroup.freeze", v3.
+
+cgroup.kill and cgroup.freeze take cgroup_mutex and hold it while they
+walk every task of the subtree. cgroup.kill is how userspace OOM
+killers, service managers and container runtimes stop a workload, often
+when the system is already under pressure. Waiting for cgroup_mutex
+makes the kill as slow as the slowest cgroup operation on the machine.
+
+In the Meta fleet:
+
+ - Over the last ten days we recorded several hung-task reports of
+   tasks blocked for more than 120 seconds in cgroup_kill_write(),
+   waiting for cgroup_mutex. The writers were systemd, two userspace OOM
+   killers (oomd and systemd-oomd), buck2 (a build system) and our
+   container agent.
+
+ - In the reports that named the mutex owner, the owner was a
+   mkdir or rmdir that was itself waiting for kernfs_rwsem to add or
+   remove cgroup files. Two more were a mkdir reclaiming memory while it
+   allocated memcg state.
+
+ - Over four weeks, a D-state sampler saw cgroup.kill writers waiting
+   for cgroup_mutex for up to 61 minutes.
+
+There is work to shorten the kernfs_rwsem waits, but cgroup.kill doesn't
+need cgroup_mutex in the first place. It needs every task that is in the
+subtree when the kill starts to get SIGKILL, including tasks that fork
+or move while the kill runs. This series keeps that guarantee without
+cgroup_mutex, and moves cgroup.freeze off cgroup_mutex as well. After
+it, these writes don't wait for other cgroup operations (a freeze write
+only waits for other freeze writes), and other cgroup operations don't
+wait for a kill or freeze walk.
+
+Patches 1-6 fix bugs found while auditing these paths and in the
+reviews of v1. They don't depend on the rest and can be taken first.
+Patches 1-5 are tagged for stable; patch 5 needs patch 4.
+
+ 1. A failed migration can make a task walk miss a task that never left
+    the cgroup, for example a cgroup.procs reader.
+ 2. A child forked while cgroup.kill walks its parent's cgroup can
+    survive the kill.
+ 3. cgroup.kill of a cgroup below a threaded cgroup can kill processes
+    that live outside of it.
+ 4. A cgroup with its own tasks and child cgroups reports frozen=1 while
+    part of its subtree still runs, and can stay frozen=1 after a thaw.
+ 5. rmdir of a cgroup whose last task is still exiting breaks the
+    ancestors' frozen counts, so they can stop reporting frozen=1.
+ 6. cgroup_leave_frozen() tests the freeze trap bit without siglock.
+
+Patches 7 and 8 add selftests for bugs 1 and 4. Patch 9 tests cgroup.kill
+in threaded cgroups, which must keep working, and below them (bug 3).
+Patch 10 splits the kernfs active reference handling out of
+cgroup_kn_lock_live(). Patch 11 moves cgroup.kill off cgroup_mutex and
+patch 12 does the same for cgroup.freeze. Both walks rely on patch 1.
+
+Without cgroup_mutex, cgroup.kill (patch 11) keeps its guarantees this
+way:
+
+ - Fork: a child forked while a walk runs is killed, as in patch 2, with
+   counters so that several walks can overlap.
+ - Migration: a task that leaves a cgroup in a subtree being killed is
+   killed when the move commits, so moves out of the tree and inside it
+   can't escape. A task that moves in from outside may or may not be
+   killed; it arrived after the kill started.
+ - CLONE_INTO_CGROUP: a child placed outside the subtree by a parent
+   inside it is killed.
+ - pid namespaces: a task killed by a move or a fork is killed the way
+   the walk would kill it. The walk sends SIGKILL from the writer, so a
+   pid namespace init is spared only if the cgroup.kill writer is inside
+   its pid namespace.
+ - Threaded cgroups: a cgroup can't switch to threaded while it, or a
+   cgroup below it, is being killed. Otherwise a thread from outside
+   could join the tree, and killing that thread would kill its whole
+   process. A cgroup must be empty to switch, and cgroup.kill returns
+   right away for an empty tree. cgroup.kill refuses threaded cgroups and
+   the cgroups below them, as patch 3 does with cgroup_mutex.
+
+Three behaviours change, and patch 11 documents them:
+
+ - A process moved out of a tree while the tree is being killed now gets
+   SIGKILL during the move. Before, the move waited until the kill was
+   done.
+ - A process in the tree that creates a child outside it with
+   CLONE_INTO_CGROUP gets a child that is killed right away. Before, the
+   fork waited until the kill was done, and then failed.
+ - Writing "threaded" to cgroup.type fails with EBUSY while the cgroup,
+   or a cgroup below it, is being killed. Before, it waited until the
+   kill was done. The cgroup has to be empty to switch, so this needs a
+   kill and a switch that run at the same time.
+
+cgroup.freeze (patch 12) gets a mutex of its own for writers. New
+cgroups inherit the freeze state under css_set_lock. The walk sets the
+new state of every cgroup in the tree before it walks the tasks, and
+then walks only the cgroups whose state it changed and that have tasks.
+Each task is set to the state of the cgroup it is in at that moment.
+
+Testing, in an 8 CPU VM with lockdep:
+
+ - reproducers for bugs 1-5: 1, 3, 4 and 5 need no kernel changes, 2
+   needs a sleep added by a debug patch. Bug 6 was found by reading the
+   code. The new selftests in patches 7, 8 and 9 fail without patches 1,
+   4 and 3;
+ - Tejun's reproducers from the review of v1 pass;
+ - race tests that widen each new window with sleeps from the same debug
+   patch, including migrations that fail, pid namespace inits that move
+   or create threads in cgroups the walk has passed, an ancestor that
+   switches to threaded, and cgroups created below a subtree the freeze
+   walk skipped. Each passes, and fails with its protection turned off;
+ - a random stress test (freeze, kill, migrations that succeed and fail,
+   fork, clone3, pid namespace inits, mkdir and rmdir), followed by
+   checks that the tree freezes and empties;
+ - the test_freezer, test_kill and test_core selftests;
+ - KCSAN in strict mode, with no reports in the changed code.
+
+
+This patch (of 12):
+
+A cgroup.procs reader can miss a process that never left the cgroup.
+With processes 148, 150 and 151 in src:
+
+  read one byte of src/cgroup.procs
+  echo 151 > empty/cgroup.procs        fails with ENOSPC
+  read the rest                        "148 150", 151 is missing
+
+Since commit 5ee01f1a7343 ("cgroup: fix race between task migration and
+iteration"), cgroup_migrate_add_task() skips an iterator past a task
+before it moves the task to mg_tasks. If the task was the last one on
+->tasks, the iterator stops at the head of ->tasks and goes to mg_tasks
+next. If the migration then fails, out_release_tset splices mg_tasks
+back onto the tail of ->tasks. The iterator finds mg_tasks empty and
+moves on to the next css_set, so it never returns the task.
+
+Any task walk that doesn't hold cgroup_mutex can miss a task this way.
+cgroup.procs reads are the easiest case, because they keep the iterator
+between reads. A ->can_attach() callback can fail the migration, for
+example cpuset's for a cgroup without CPUs.
+
+Point such an iterator at the first task that is moved back. The
+iterator can then return a task twice, which a migration to a css_set
+it hasn't walked yet can already cause.
+
+The selftest added later in this series fails without this patch.
+
+Link: https://lore.kernel.org/20261204184041.1489976-1-shakeel.butt@linux.dev
+Link: https://patch.msgid.link/20261204184041.1489976-2-shakeel.butt@linux.dev
+Fixes: 5ee01f1a7343 ("cgroup: fix race between task migration and iteration")
+Signed-off-by: Shakeel Butt <shakeel.butt@linux.dev>
+Reported-by: Tejun Heo <tj@kernel.org>
+Closes: https://lore.kernel.org/r/a6553d7921f3f47b7b890bfd232de644@kernel.org
+Reported-by: Sashiko <sashiko-bot@kernel.org>
+Closes: https://lore.kernel.org/r/sashiko-outbox-241838@kernel.org
+Cc: Qingye Zhao <zhaoqingye@honor.com>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Michal Koutný <mkoutny@suse.com>
+Cc: Michal Hocko <mhocko@kernel.org>
+Cc: Roman Gushchin <roman.gushchin@linux.dev>
+Cc: Christian Brauner <brauner@kernel.org>
+Cc: Oleg Nesterov <oleg@redhat.com>
+Cc: Sebastian Andrzej Siewior <bigeasy@linutronix.de>
+Cc: Suren Baghdasaryan <surenb@google.com>
+Cc: T.J. Mercier <tjmercier@google.com>
+Cc: Usama Arif <usama.arif@linux.dev>
+Cc: <stable@vger.kernel.org>

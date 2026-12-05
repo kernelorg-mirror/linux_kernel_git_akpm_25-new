@@ -1,0 +1,64 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: x86/kgdb: mark hardware breakpoints active for perf callbacks
+Date: Fri, 04 Dec 2026 11:14:00 -0800
+
+Hardware breakpoints and watchpoints which are set through KGDB on x86
+no longer stop the kernel.  The debug exception is taken and thrown
+away.  With CONFIG_KGDB_TESTS_ON_BOOT=y the hardware breakpoint test
+misses kgdbts_break_test() and stops at its fallback kgdb_breakpoint().
+This has been so since c9bc1753b3cc ("perf: Fix __perf_event_overflow()
+vs perf_remove_from_context() race"), which was also backported to the
+stable kernels.
+
+KGDB cannot enable a perf event from inside the debugger.  It creates
+its breakpoint events disabled and installs them by hand with
+arch_install_hw_breakpoint().  When a breakpoint triggers,
+hw_breakpoint_handler() calls perf_bp_event(), which is meant to reach
+kgdb_hw_overflow_handler().  That handler sets virtual_dr6, which makes
+hw_breakpoint_handler() pass the exception on to the KGDB notifier.
+
+c9bc1753b3cc made perf_swevent_event() return unless the event is in
+PERF_EVENT_STATE_ACTIVE.  KGDB's events stay in PERF_EVENT_STATE_OFF, so
+kgdb_hw_overflow_handler() is not called any more and
+hw_breakpoint_handler() ends the exception with NOTIFY_STOP.
+
+When KGDB installs a breakpoint, set the event to
+PERF_EVENT_STATE_ACTIVE and clear hw.state.  When KGDB uninstalls it,
+set PERF_EVENT_STATE_OFF and PERF_HES_STOPPED.  Those are the states in
+which the breakpoint PMU's own add and del methods leave an event.
+
+While a KGDB breakpoint is installed, perf now believes that it
+scheduled the event in.  If perf reschedules the events of that CPU in
+that time, it treats the breakpoint as its own: it uninstalls it and
+installs it again as an ordinary enabled event.
+
+Peter Zijlstra has proposed removing KGDB support from x86 [1].  That
+has not been decided.
+
+Reproduced with CONFIG_KGDB_TESTS_ON_BOOT=y, CONFIG_HAVE_HW_BREAKPOINT=y
+and CONFIG_PERF_EVENTS=y.
+
+Link: https://lore.kernel.org/20261028122124.GJ2668804@noisy.programming.kicks-ass.net [1]
+Fixes: c9bc1753b3cc ("perf: Fix __perf_event_overflow() vs perf_remove_from_context() race")
+Cc: Peter Zijlstra <peterz@infradead.org>
+Cc: Jason Wessel <jason.wessel@windriver.com>
+Cc: Daniel Thompson <danielt@kernel.org>
+Cc: Douglas Anderson <dianders@chromium.org>
+Cc: Thomas Gleixner <tglx@kernel.org>
+Cc: Ingo Molnar <mingo@redhat.com>
+Cc: Borislav Petkov <bp@alien8.de>
+Cc: Dave Hansen <dave.hansen@linux.intel.com>
+Cc: "H. Peter Anvin" <hpa@zytor.com>
+---
+The code is testbot's
+x86-kgdb-mark-hardware-breakpoints-active-for-perf.patch, unchanged.  The
+changelog was rewritten, and the Fixes tag and the paragraph about perf
+rescheduling were added.  Not compiled here.
+
+The weak point is that paragraph.  The patch tells perf that an event is
+active which perf did not schedule in.  I read event_sched_out() and the
+schedule-in path: the breakpoint PMU is a software-context PMU, so none of
+the hardware counter accounting is touched, and I found nothing which
+crashes, and by my reading the breakpoint keeps working.  I did not find a
+smaller fix which avoids it without changing perf.  Nobody has tested "perf
+record -a" while a KGDB hardware breakpoint is set.

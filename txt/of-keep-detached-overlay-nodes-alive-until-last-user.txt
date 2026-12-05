@@ -1,0 +1,71 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: of: keep detached overlay nodes alive until their last user
+Date: Fri, 04 Dec 2026 10:55:33 -0800
+
+Removing a devicetree overlay while something still holds a reference to
+one of its nodes leaks the node and leaves it pointing at freed memory.
+People who load and unload overlays at run time have hit this.  The
+report in [1] has the "ERROR: memory leak, expected refcount 1 instead
+of 2" message for each node when the overlay is removed, and
+"refcount_t: addition on 0; use-after-free." warnings when the last
+reference is dropped.
+
+__of_changeset_entry_destroy() expects to hold the only reference to a
+node which the overlay created.  If there are more, it reports a leak
+and leaves OF_OVERLAY_FREE_CSET clear, so that of_node_release() will
+refuse to free the node.  But an extra reference is not always a missing
+of_node_put().  A struct device which was created from the node holds
+dev->of_node until the device is released, and that can be later than
+the removal of the overlay.  A device link drops its reference from a
+workqueue, and CONFIG_DEBUG_KOBJECT_RELEASE=y delays every release on
+purpose.
+
+The node which is left behind is not safe to keep.  Its ->name points
+into the overlay's copy of the devicetree, which
+free_overlay_changeset() frees.  It holds no reference on its ->parent,
+which can be another node of the same overlay.  Whoever still holds the
+node can follow both pointers, and of_node_release() walks ->parent
+when it reports the node.
+
+8917e7385346 ("of: dynamic: Synchronize of_changeset_destroy() with the
+devlink removals") made of_changeset_destroy() wait for device links.
+Nothing can wait for every other holder of a device.
+
+Let the node be freed when its last reference is dropped, whenever that
+is: always set OF_OVERLAY_FREE_CSET when the changeset entry is
+destroyed.  To make the late free safe, give each node which an overlay
+creates its own copy of the name and a reference on its parent, and
+release both in of_node_release().  Also put the new node when it
+cannot be added to the changeset.  That was a leak.
+
+This removes the "expected refcount 1" report.  It could not tell a late
+of_node_put() from a missing one.  A node whose reference is never
+dropped is now an ordinary memory leak, of the kind which kmemleak
+finds.
+
+Nuno Sa proposed freeing such nodes on their last of_node_put() in 2023
+[2].  Frank Rowand objected that this hid the symptom of device links
+being dropped asynchronously [3], and the wait for device links was
+merged instead.  That wait does not help with the other holders.
+
+Reproduced with CONFIG_OF_UNITTEST=y and CONFIG_DEBUG_KOBJECT_RELEASE=y,
+where several overlay test devices were released after their overlay
+had been removed.
+
+Link: https://lore.kernel.org/20230511151047.1779841-1-nuno.sa@analog.com [1]
+Link: https://lore.kernel.org/20230511151047.1779841-2-nuno.sa@analog.com [2]
+Link: https://lore.kernel.org/32553632-d8c8-f110-ebc0-78f7bbb66f91@gmail.com [3]
+Cc: Rob Herring <robh@kernel.org>
+Cc: Saravana Kannan <saravanak@kernel.org>
+Cc: Frank Rowand <frowand.list@gmail.com>
+Cc: Nuno Sa <nuno.sa@analog.com>
+Cc: Herve Codina <herve.codina@bootlin.com>
+---
+The code is testbot's
+of-keep-detached-overlay-nodes-alive-until-last-user.patch, unchanged.  The
+changelog was rewritten and the history was added.  Apply after
+of-avoid-formatting-zero-refcount-nodes-in-release.patch.  Not compiled
+here.
+
+Expect pushback: [3] is the devicetree overlay maintainer of 2023
+turning down the same idea.
