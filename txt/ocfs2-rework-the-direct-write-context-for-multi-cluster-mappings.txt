@@ -1,0 +1,75 @@
+From: Heming Zhao <heming.zhao@suse.com>
+Subject: ocfs2: rework the direct write context for multi-cluster mappings
+Date: Sat, 05 Dec 2026 22:39:55 +0800
+
+The direct write path maps one cluster per ->get_block() call, so the
+write context, the folio preparation and the unwritten extent tracking are
+all built around a single cluster.  A mapping that spans many clusters
+needs none of that re-done per cluster.
+
+Rework the write context to describe a range:
+
+  - ocfs2_alloc_write_ctxt() allocates one descriptor per cluster of the
+    requested range, and ocfs2_dio_trim_write_ctxt() cuts it at the first
+    cluster that is not of the same kind as the first, so a mapping is
+    all hole, all unwritten or all written, and contiguous on disk.
+  - ocfs2_dio_alloc_clusters() allocates the whole contiguous range with
+    one ocfs2_add_inode_data() call and shortens the write if the allocator
+    returns less, using ocfs2_lock_allocators_dio() to reserve for it.
+  - ocfs2_grab_folios_direct() and ocfs2_prepare_cluster_folios() prepare
+    the folios of the first and the last cluster only; the clusters in
+    between are covered by the user range and need no page cache page.
+    ocfs2_dio_need_zero_folios() decides whether any folio is needed at
+    all.
+  - ocfs2_write_clusters_direct() zeroing is limited to the head and tail
+    windows, so it does not touch blocks an earlier mapping of the same
+    write has already written.
+
+Unwritten extents are recorded as a range with an owner instead of one
+entry per cluster carrying a physical address:
+
+  - struct ocfs2_unwritten_extent gains ue_owner and ue_clusters and loses
+    ue_phys; the physical cluster is looked up at conversion time with
+    ocfs2_get_clusters_uncached(), because the extent map cache merges
+    adjacent records and the conversion works one record at a time.
+  - ocfs2_dio_add_unwritten() records the runs of clusters a write zeroed,
+    and ocfs2_unwritten_check_locked() only consults the list.  The list is
+    walked once per write context under a single ip_lock hold rather than
+    once per cluster.
+  - ocfs2_dio_end_io_write() converts the recorded ranges, clipping them to
+    the bytes actually written, and updates i_size.
+  - ip_unwritten_wq is added and ocfs2_free_unwritten_list() wakes it, so a
+    later patch can wait for the entries of another write.
+
+ocfs2_write_begin_nolock() takes the owner and returns the end of the
+range it touched, so a caller can clean up the head and tail folios after
+it has dropped the locks and freed the write context.  The buffered and
+mmap callers pass NULL.
+
+The buffer_head direct write path is ported onto this: get_block() passes
+the dio write context as the owner and splices the recorded range into it,
+and completion converts the ranges through ocfs2_dio_end_io_write().  It
+still maps one cluster per call, so behaviour is unchanged.
+
+The buffer_head path keeps its own concurrency behaviour here.  The
+unwritten check still just defers to whichever write recorded the cluster,
+without distinguishing an owner, because the wait for foreign records is
+added with the iomap mapping in the next patch.  And the orphan entry
+get_block() adds is removed in ocfs2_dio_bh_end_io(), as the old
+ocfs2_dio_end_io_write() did: leaving it set makes the next extending write
+recover it by truncating to i_size, freeing clusters another write has just
+allocated.
+
+ocfs2_iomap_begin() now passes IOMAP_NOWAIT to ocfs2_lock_map_blocks(),
+which trylocks ip_alloc_sem and returns -EAGAIN instead of blocking.  The
+direct read path already goes through ocfs2_iomap_begin(), so this makes
+non-blocking direct reads honour IOCB_NOWAIT too, not just the direct
+write path reworked here.
+
+Link: https://patch.msgid.link/20261205143959.704982-7-joseph.qi@linux.alibaba.com
+Signed-off-by: Heming Zhao <heming.zhao@suse.com>
+Signed-off-by: Joseph Qi <joseph.qi@linux.alibaba.com>
+Co-developed-by: Joseph Qi <joseph.qi@linux.alibaba.com>
+Cc: Christoph Hellwig <hch@lst.de>
+Cc: Mark Fasheh <mark@fasheh.com>
+Cc: Joel Becker <jlbec@evilplan.org>
