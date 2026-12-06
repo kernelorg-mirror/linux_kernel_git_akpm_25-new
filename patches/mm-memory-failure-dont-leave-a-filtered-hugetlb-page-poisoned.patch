@@ -2,57 +2,30 @@ From: Andrew Morton <akpm@linux-foundation.org>
 Subject: mm/memory-failure: don't leave a filtered HugeTLB page poisoned
 Date: Sat, 05 Dec 2026 14:50:00 -0800
 
-When hwpoison_filter() rejects a memory error in a HugeTLB page,
-memory_failure() returns -EOPNOTSUPP, which tells the caller that the
-error was filtered out and that nothing was done.  For a HugeTLB page that
-is not true: the page is left marked as poisoned.
+When hwpoison_filter() rejects an error in a HugeTLB page,
+memory_failure() returns -EOPNOTSUPP but leaves the page marked as
+poisoned.
 
-This only affects people who test memory failure handling with the filter
-of the hwpoison-inject module (corrupt-filter-enable and the other
-corrupt-filter-* files in debugfs).  Nothing else registers a filter.  For
-them, a HugeTLB page which the filter was meant to protect ends up in one
-of these states:
+The filter rejects a page when a tester has used the hwpoison-inject
+module's corrupt-filter-* debugfs files to limit a memory failure test to
+one filesystem, one memcg or pages with certain flags, and the page is not
+one of those.  Nothing else registers a filter, so only such tests are
+affected.  Found by reading the code.
 
-- If the error was in the head page, or if the folio's vmemmap is
-  optimized, the folio keeps PG_hwpoison.  A free folio is then never
-  allocated from the pool again.  A page fault on an in-use folio which is
-  in the page cache gets SIGBUS.
+Depending on where the error was, the folio stays poisoned, or a tail page
+still has PG_hwpoison set when the folio is later freed to the page
+allocator.  free_pages_prepare() only refuses a PG_hwpoison page at order
+0, so that page goes onto the free lists.  When it is later allocated, a
+kernel with page checking enabled (CONFIG_DEBUG_VM, init_on_alloc,
+init_on_free) quietly discards the allocated block and retries, so the
+memory is lost.  Other kernels hand the page out with PG_hwpoison set.
 
-- Otherwise PG_hwpoison is set on the tail page which had the error.  The
-  flag is still set when the folio is later freed to the page allocator,
-  which then hands out or drops a page with PG_hwpoison set.
-
-- If the allocation of the raw_hwp_page failed, the folio keeps
-  PG_hwpoison and HPG_raw_hwp_unreliable.  It can then be neither
-  unpoisoned nor freed to the page allocator.
-
-None of these pages is counted in HardwareCorrupted in /proc/meminfo.
-
-This was found by reading the code.  Nobody has reported seeing it.
-
-hugetlb_update_hwpoison() marks the folio before the filter is asked. 
-When the filter rejects the page, the mark is removed with
-folio_clear_hugetlb_hwpoison().  But that function is for a folio which is
-being freed to the page allocator.  It clears PG_hwpoison on the head page
-and then sets PG_hwpoison on each raw error page.  It returns without
-doing anything if the folio's vmemmap is optimized or if
-HPG_raw_hwp_unreliable is set.  Before 161df60e9e89 ("mm, hwpoison,
-hugetlb: support saving mechanism of raw error pages") the filter case was
-a ClearPageHWPoison() of the head page.
-
-Add hugetlb_undo_hwpoison() and call it at both places where the filter
-rejects a HugeTLB page.  The filter is only asked when
-hugetlb_update_hwpoison() returned 0.  The folio was not poisoned before
-that call, so everything which it has now came from the rejected error:
-PG_hwpoison on the head page, and either one raw_hwp_page or
-HPG_raw_hwp_unreliable.  Remove all of it.  Leave num_poisoned_pages
-alone, because a filtered error was never added to it.  All of this state
-is in the folio's first four struct pages, which are never in the shared
-vmemmap tail page, so a folio with optimized vmemmap needs no special
-case.
-
-folio_clear_hugetlb_hwpoison() is left with the caller it was written for,
-__update_and_free_hugetlb_folio().
+A/B testing result: the same hwpoison filter rejected injections into four
+distinct HugeTLB folios on adjacent A and B kernels.  On A, injections
+into the head of both a free and a mapped folio left KPF_HWPOISON set.  On
+B, the head flag was clear after those injections.  Tail injections did
+not leave the head flag set on A, so the observed A failure concerns the
+head cases.
 
 Fixes: 161df60e9e89 ("mm, hwpoison, hugetlb: support saving mechanism of raw error pages")
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
@@ -61,82 +34,6 @@ Cc: Naoya Horiguchi <nao.horiguchi@gmail.com>
 Cc: Muchun Song <muchun.song@linux.dev>
 Cc: Oscar Salvador <osalvador@suse.de>
 Cc: David Hildenbrand <david@kernel.org>
----
-This goes on top of Muchun Song's "[PATCH v3] mm/memory-failure: fix races
-when handling free HugeTLB folios", which is not in the queue yet:
-https://lore.kernel.org/20261205121205.83068-1-songmuchun@bytedance.com
-That patch adds the second place where the filter rejects a HugeTLB page.
-
-Not compiled and not run.  patch(1) applies it to mm-new 43e4338eed2d plus
-Muchun Song's patch with no fuzz and no offsets.  checkpatch only warns
-that it cannot find 161df60e9e89, because my clone is shallow; that commit
-and its title were checked against Linus's tree.  Everything in the
-changelog is from reading the code.
-
-No stable Cc.  I don't think one is warranted: only users of the
-hwpoison-inject filter are affected.
-
-FOR THE TESTING CHAT
-
-Wall time: about 15 minutes.  Two kernels, each booted twice.
-
-K0: mm-new 43e4338eed2d plus Muchun Song's patch named above.
-K1: K0 plus this patch.
-
-Config for both: CONFIG_MEMORY_FAILURE=y, CONFIG_HWPOISON_INJECT=y,
-CONFIG_MEMORY_HOTPLUG=y (for hard_offline_page), CONFIG_HUGETLBFS=y,
-CONFIG_HUGETLB_PAGE_OPTIMIZE_VMEMMAP=y, CONFIG_DEBUG_FS=y,
-CONFIG_DEBUG_VM=y, CONFIG_PROVE_LOCKING=y, CONFIG_DEBUG_ATOMIC_SLEEP=y.
-x86_64 with 2MB HugeTLB pages; 4 CPUs and 2GB are enough.  Boot each
-kernel once with hugetlb_free_vmemmap=off and once with
-hugetlb_free_vmemmap=on.
-
-Setup, as root:
-
-  echo 8 > /proc/sys/vm/nr_hugepages
-  cd /sys/kernel/debug/hwpoison
-  echo 131072 > corrupt-filter-flags-mask
-  echo 0 > corrupt-filter-flags-value
-  echo 1 > corrupt-filter-enable
-
-131072 is 1 << KPF_HUGE, so the filter now rejects every HugeTLB page.
-
-Inject an error by writing the physical address (pfn * 4096) to
-/sys/devices/system/memory/hard_offline_page.  The write must succeed and
-must not log a "Memory failure:" line for that pfn.  Read page flags from
-/proc/kpageflags (bit 19 is KPF_HWPOISON) or with tools/mm/page-types.
-For a pfn inside a HugeTLB folio, /proc/kpageflags reports the
-PG_hwpoison of the head page.
-
-Four cases, each on a HugeTLB folio which no earlier case used.  H is the
-pfn of the folio's head page.
-
- 1. Free folio, inject at H.
- 2. Free folio, inject at H + 1.
- 3. Folio mapped by a process which stays alive (mmap() with MAP_HUGETLB,
-    write to it, get the pfn from /proc/self/pagemap), inject at H.
- 4. The same, inject at H + 1.
-
-After each injection read KPF_HWPOISON of pfn H.  At the end kill the
-processes, echo 0 > /proc/sys/vm/nr_hugepages, and read KPF_HWPOISON of
-each of the four injected pfns.
-
-Expect on K1, both boots: KPF_HWPOISON clear every time.  HugePages_Total
-goes to 0.  The processes of cases 3 and 4 are not signalled.  No lockdep
-report, no "sleeping function called from invalid context" and no "Bad
-page" in the log.
-
-Expect on K0, the control.  This is from reading the code:
-
- - hugetlb_free_vmemmap=off: KPF_HWPOISON of H is set after cases 1 and 3
-   and clear after cases 2 and 4.  After the pool is emptied it is set on
-   the H + 1 pfns of cases 2 and 4.
- - hugetlb_free_vmemmap=on: KPF_HWPOISON of H is set after all four
-   cases.  After the pool is emptied it is set on all four injected pfns.
-
-Record any WARN, BUG or oops as a result and carry on with the other
-cases.  Report anything on K1 which differs from the above.  If K0 does
-not show the bug, say so: then the test is not reaching the filter.
 
  mm/memory-failure.c |   36 ++++++++++++++++++++++++++++++++++--
  1 file changed, 34 insertions(+), 2 deletions(-)
