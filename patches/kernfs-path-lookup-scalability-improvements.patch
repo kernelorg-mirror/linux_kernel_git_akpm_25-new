@@ -4,15 +4,13 @@ Date: Tue, 24 Nov 2026 22:00:14 -0800
 
 Patch series "kernfs: lockless path lookup and stat()".
 
-sysfs and cgroupfs each manage about 1.4 million path lookups per second
-in total, however many CPUs are doing them.  And one reader which is
-preempted at the wrong moment, plus one chown() waiting behind it, stalls
-every other lookup and stat() in the filesystem.
-
-A path lookup in either leaves RCU walk at its first kernfs component and
-then takes kernfs_iattr_rwsem for reading in every directory of the path.
-stat() takes it once more in ->getattr().  There is one of those rwsems
-per filesystem.
+A path lookup in sysfs or cgroupfs leaves RCU walk at its first kernfs
+component and then takes kernfs_iattr_rwsem for reading in every directory
+of the path.  stat() takes it once more in ->getattr().  There is one of
+those rwsems per filesystem, so each filesystem manages about 1.4 million
+lookups per second however many CPUs are doing them.  And when a chown()
+waits behind a reader which was preempted, every other lookup and stat()
+in the filesystem waits behind that chown().
 
 With this series a cached path is looked up in RCU walk with no kernfs
 lock, and ->getattr() takes none either.
@@ -33,21 +31,21 @@ Patchset structure:
 
 [2/4]: make ->getattr() lockless in the same way.
 
-[3/4]: move the permission helper, which [1/4] adds inside kernfs so that
-       it is a kernfs-only change, to fs/namei.c.  No functional change.
+[3/4]: move the permission helper which [1/4] adds to kernfs into
+       fs/namei.c.  No functional change.
 
-[4/4]: give generic_permission() and the moved helper one copy of the
+[4/4]: give generic_permission() and that helper one copy of the
        capability checks.  No functional change.
 
 One regression: 16 or more processes which do nothing but open and close
 the same file are 2% to 5% slower.  They are limited by a mutex in
 kernfs_fop_open(), and nothing else now holds them back from it.  A
-series which takes that mutex out of open and close is written and will
-be posted separately.  See below the "---" of patch 1.
+series which takes that mutex out of open and close will be posted
+separately.  See below the "---" of patch 1.
 
 This is on top of Shakeel's "kernfs: stop taking kernfs_iattr_rwsem for
-writing in mkdir/rmdir" [1] and his "cgroup: don't hold cgroup_mutex for
-cgroup.kill and cgroup.freeze" [10].
+writing in mkdir/rmdir" [1].
+
 
 This patch (of 4):
 
@@ -72,13 +70,13 @@ So
         return kernfs_mode_permission(mode, uid, gid, mask);
 
 where the slowpath leaves RCU walk, takes kernfs_iattr_rwsem and refreshes
-the inode's copies, which other parts of the VFS still read.  The decision
-itself does not use the inode, so the slowpath is a choice.  It is only
+the inode's copies, which other parts of the VFS still read.  It is only
 taken after a chmod() or chown().
 
 setattr changes the node's mode and owner inside a write section of the
 seqcount, with preemption disabled.  kernfs_mode_permission() is new: it
-is generic_permission()'s checks, on values instead of on an inode.
+is generic_permission()'s checks, on values instead of on an inode.  Patch
+3 moves it to the VFS.
 
 This is safe due to three observed behaviors.  They introduce some
 fragility - they must be preserved.
@@ -95,14 +93,10 @@ fragility - they must be preserved.
 
 Comments at each of these sites explain the dependency.
 
-kernfs_mode_permission() and its helper kernfs_capable_wrt_owner() are in
-kernfs only until patch 3, which moves them to the VFS.
-
 Detailed performance and correctness testing results are presented below
 this patch's "---" so they can be viewed via this patch's Link:.
 
 Link: https://lore.kernel.org/20261118220154.2965621-1-shakeel.butt@linux.dev [1]
-Link: https://lore.kernel.org/20261130173425.4117363-1-shakeel.butt@linux.dev [10]
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
 Cc: Greg Kroah-Hartman <gregkh@linuxfoundation.org>
 Cc: Tejun Heo <tj@kernel.org>
@@ -113,7 +107,7 @@ Cc: Imran Khan <imran.f.khan@oracle.com>
 Cc: Al Viro <viro@zeniv.linux.org.uk>
 Cc: Jan Kara <jack@suse.cz>
 ---
-DETAILED DESCRIPTION AND RESULTS
+DETAILED RESULTS
 
 Setup: KVM guests with 64 virtual CPUs in two NUMA nodes and 16GB, on a
 64-core, 128-thread AMD Threadripper PRO 3995WX.  7.4-rc4 with the mm
@@ -121,9 +115,9 @@ queue, no debug options, [1] under both kernels.  Median of three runs on
 a fresh boot.  Rows marked * are the median of 15 boots of each kernel,
 interleaved.
 
-This table is for this patch alone, on an earlier mm queue, without [10].
-The figures in the series introduction are for all four patches, on top
-of [1] and [10].
+This table is for this patch alone, on an earlier mm queue.  The figures
+in the series introduction are for all four patches, with [10] as well as
+[1] under both kernels.
 
 Test                                      Speedup
 access-1-cgroup-file                        1.40x
@@ -222,16 +216,13 @@ kernfs_fop_release() take to maintain the node's list of open files: twice
 per open and close, three times for a file with ->release(), which is
 every cgroup file.  The unpatched kernel is already at that limit, 1.1
 million open+close per second, with osq_lock() at 87% of its profile.
-With the series it is 90%.  Lookups queueing for kernfs_iattr_rwsem used
-to keep some processes away from the mutex.  Now all of them spin on it.
-The profile fits that explanation but does not prove it.
+With the series it is 90%.  Probably lookups queueing for
+kernfs_iattr_rwsem used to keep some processes away from the mutex, and
+now all of them spin on it.
 
-A series which takes this mutex out of open and close is written and
-will be posted separately.  A file with neither ->release() nor ->mmap(),
-which is most of sysfs, opens and closes with an RCU lookup and a
-reference count.  The others get spinlocks, split under contention, and
-->release() is called with no lock.  As it stands, 64 processes on one
-file are about 4x faster with it, for a cgroup file and for a sysfs file.
+A series which takes this mutex out of open and close will be posted
+separately.  With it, 64 processes on one file are about 4x faster, for a
+cgroup file and for a sysfs file.
 
 IMPLEMENTATION NOTES
 
@@ -239,14 +230,8 @@ kernfs_dop_revalidate() reads ->d_inode once, with d_inode_rcu().  An RCU
 walk can be inside a superblock which is being killed, hence the RCU-freed
 kernfs_super_info.
 
-Only the stores of the mode, uid and gid are in the seqcount write
-section.  The iattrs are allocated before it and the times set after it.
-
 The seqcount has a cacheline to itself at the end of struct kernfs_root,
 which grows from 232 to 320 bytes on x86_64.
-
-Accesses which are lockless by design are marked data_race() or
-WRITE_ONCE(), each with a comment.
 
 CORRECTNESS TESTING
 
@@ -325,15 +310,15 @@ Link: https://lore.kernel.org/20240109214828.252092-4-tj@kernel.org [8]
 Link: https://lore.kernel.org/20250213145023.2820193-1-bigeasy@linutronix.de [9]
 Link: https://lore.kernel.org/20261130173425.4117363-1-shakeel.butt@linux.dev [10]
 
- fs/kernfs/dir.c             |   24 ++
- fs/kernfs/inode.c           |  278 ++++++++++++++++++++++++++++++----
+ fs/kernfs/dir.c             |   24 ++-
+ fs/kernfs/inode.c           |  270 ++++++++++++++++++++++++++++++----
  fs/kernfs/kernfs-internal.h |   13 +
  fs/kernfs/mount.c           |    5 
- 4 files changed, 287 insertions(+), 33 deletions(-)
+ 4 files changed, 279 insertions(+), 33 deletions(-)
 
 --- a/fs/kernfs/dir.c~kernfs-path-lookup-scalability-improvements
 +++ a/fs/kernfs/dir.c
-@@ -565,6 +565,10 @@ void kernfs_get(struct kernfs_node *kn)
+@@ -571,6 +571,10 @@ void kernfs_get(struct kernfs_node *kn)
  }
  EXPORT_SYMBOL_GPL(kernfs_get);
  
@@ -344,7 +329,7 @@ Link: https://lore.kernel.org/20261130173425.4117363-1-shakeel.butt@linux.dev [1
  static void kernfs_free_rcu(struct rcu_head *rcu)
  {
  	struct kernfs_node *kn = container_of(rcu, struct kernfs_node, rcu);
-@@ -627,6 +631,7 @@ void kernfs_put(struct kernfs_node *kn)
+@@ -633,6 +637,7 @@ void kernfs_put(struct kernfs_node *kn)
  		/* just released the root kn, free @root too */
  		idr_destroy(&root->ino_idr);
  		simple_xattr_cache_cleanup(&root->xa_cache);
@@ -352,7 +337,7 @@ Link: https://lore.kernel.org/20261130173425.4117363-1-shakeel.butt@linux.dev [1
  		kfree_rcu(root, rcu);
  	}
  }
-@@ -1031,6 +1036,7 @@ struct kernfs_root *kernfs_create_root(s
+@@ -1037,6 +1042,7 @@ struct kernfs_root *kernfs_create_root(s
  	spin_lock_init(&root->kernfs_idr_lock);
  	init_rwsem(&root->kernfs_rwsem);
  	init_rwsem(&root->kernfs_iattr_rwsem);
@@ -360,7 +345,7 @@ Link: https://lore.kernel.org/20261130173425.4117363-1-shakeel.butt@linux.dev [1
  	init_rwsem(&root->kernfs_supers_rwsem);
  	INIT_LIST_HEAD(&root->supers);
  	rwlock_init(&root->kernfs_rename_lock);
-@@ -1175,14 +1181,22 @@ static int kernfs_dop_revalidate(struct
+@@ -1181,14 +1187,22 @@ static int kernfs_dop_revalidate(struct
  				 struct dentry *dentry, unsigned int flags)
  {
  	struct kernfs_node *parent = dir->i_private;
@@ -386,7 +371,7 @@ Link: https://lore.kernel.org/20261130173425.4117363-1-shakeel.butt@linux.dev [1
  		/*
  		 * If the kernfs parent node has changed discard and proceed to
  		 * ->lookup.
-@@ -1196,9 +1210,7 @@ static int kernfs_dop_revalidate(struct
+@@ -1202,9 +1216,7 @@ static int kernfs_dop_revalidate(struct
  		return !kernfs_dir_changed(parent, dentry);
  	}
  
@@ -516,7 +501,7 @@ Link: https://lore.kernel.org/20261130173425.4117363-1-shakeel.butt@linux.dev [1
  }
  
  /**
-@@ -230,11 +281,24 @@ static bool kernfs_dir_nlink(struct kern
+@@ -230,11 +281,26 @@ static bool kernfs_dir_nlink(struct kern
  	return true;
  }
  
@@ -531,31 +516,26 @@ Link: https://lore.kernel.org/20261130173425.4117363-1-shakeel.butt@linux.dev [1
  
 -	inode->i_mode = kn->mode;
 +	/*
-+	 * Callers hold kernfs_iattr_rwsem for reading only, so two of them
-+	 * can store to one inode at the same time.  They store the same
-+	 * values, because the node cannot change under the rwsem.
-+	 * kernfs_inode_current() reads these fields with no lock at all.
-+	 * Both are intended; WRITE_ONCE() says so and keeps the stores
-+	 * whole.
++	 * Callers hold kernfs_iattr_rwsem for reading, so two of them can
++	 * store the same values to one inode at once, and
++	 * kernfs_inode_current() reads these fields with no lock.  Hence
++	 * WRITE_ONCE().
++	 *
++	 * kernfs_init_inode() does not hold the rwsem.  If a setattr races
++	 * with it the new inode starts out stale, and is refreshed at its
++	 * first ->permission() or ->getattr().
 +	 */
 +	WRITE_ONCE(inode->i_mode, kn->mode);
  	attrs = kernfs_iattrs_noalloc(kn);
  	if (attrs)
  		/*
-@@ -244,6 +308,66 @@ static void kernfs_refresh_inode(struct
+@@ -244,6 +310,56 @@ static void kernfs_refresh_inode(struct
  		set_inode_attr(inode, attrs);
  }
  
-+/**
-+ * kernfs_read_mode_owner - read the mode and owner of a node without a lock
-+ * @root: kernfs_root which @kn belongs to
-+ * @kn: node to read
-+ * @mode: where to return the mode
-+ * @uid: where to return the owner
-+ * @gid: where to return the owning group
-+ *
-+ * The three are returned as they were at one moment: never some from
-+ * before a chmod() or chown() and the rest from after it.
++/*
++ * Read the mode and owner of @kn as they were at one moment: never some
++ * from before a chmod() or chown() and the rest from after it.
 + *
 + * This takes no lock and does not sleep, so it can be used in RCU walk.
 + * @kn, its iattrs and @root are all freed by RCU.
@@ -568,11 +548,9 @@ Link: https://lore.kernel.org/20261130173425.4117363-1-shakeel.butt@linux.dev [1
 +	unsigned int seq;
 +
 +	/*
-+	 * The three reads below race with kernfs_set_mode_owner() by design.
-+	 * Whatever is read while a setattr is changing these fields is thrown
-+	 * away by the retry.  KCSAN knows about seqcount read sections but
-+	 * has still been seen to report these reads, rarely.  data_race()
-+	 * stops that.  It does not change the generated code.
++	 * Whatever is read while kernfs_set_mode_owner() is storing is thrown
++	 * away by the retry, but KCSAN has still reported these reads.  Hence
++	 * data_race().
 +	 */
 +	do {
 +		seq = read_seqcount_begin(&root->iattr_seq);
@@ -592,11 +570,10 @@ Link: https://lore.kernel.org/20261130173425.4117363-1-shakeel.butt@linux.dev [1
 + * Are the inode's copies of the mode and owner the ones passed in?
 + *
 + * The inode is read with no lock, while kernfs_refresh_inode() or
-+ * setattr_copy() may be storing to it.  That is intended, hence
-+ * data_race().  A wrong answer is harmless either way: a false "no" costs
-+ * one trip through the slowpath, and a false "yes" leaves the refresh to
-+ * the next caller.  The caller does not use the inode's copies for its
-+ * own result.  READ_ONCE() keeps the compiler from reading a field twice.
++ * setattr_copy() may be storing to it, hence data_race().  A wrong answer
++ * is harmless: a false "no" costs one trip through the slowpath, and a
++ * false "yes" leaves the refresh to the next caller.  The caller does not
++ * use the inode's copies for its own result.
 + */
 +static bool kernfs_inode_current(struct inode *inode, umode_t mode,
 +				 kuid_t uid, kgid_t gid)
@@ -609,7 +586,7 @@ Link: https://lore.kernel.org/20261130173425.4117363-1-shakeel.butt@linux.dev [1
  int kernfs_iop_getattr(const struct mnt_idmap *idmap,
  		       const struct path *path, struct kstat *stat,
  		       u32 request_mask, unsigned int query_flags)
-@@ -359,25 +483,129 @@ void kernfs_evict_inode(struct inode *in
+@@ -359,25 +475,129 @@ void kernfs_evict_inode(struct inode *in
  	kernfs_put(kn);
  }
  
@@ -753,7 +730,7 @@ Link: https://lore.kernel.org/20261130173425.4117363-1-shakeel.butt@linux.dev [1
  int kernfs_xattr_get(struct kernfs_node *kn, const char *name,
 --- a/fs/kernfs/kernfs-internal.h~kernfs-path-lookup-scalability-improvements
 +++ a/fs/kernfs/kernfs-internal.h
-@@ -57,6 +57,16 @@ struct kernfs_root {
+@@ -58,6 +58,16 @@ struct kernfs_root {
  	struct rcu_head		rcu;
  
  	struct simple_xattr_cache xa_cache;
@@ -770,7 +747,7 @@ Link: https://lore.kernel.org/20261130173425.4117363-1-shakeel.butt@linux.dev [1
  };
  
  /* +1 to avoid triggering overflow warning when negating it */
-@@ -103,6 +113,9 @@ struct kernfs_super_info {
+@@ -104,6 +114,9 @@ struct kernfs_super_info {
  
  	/* anchored at kernfs_root->supers, protected by kernfs_rwsem */
  	struct list_head	node;
