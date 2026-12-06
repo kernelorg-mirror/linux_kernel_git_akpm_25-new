@@ -1,0 +1,433 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: selftests/mincore: test swapped-out large tmpfs folios
+Date: Sun, 06 Dec 2026 15:20:00 -0800
+
+Patch series "mm: mincore() and MADV_WILLNEED on swapped-out large shmem
+folios".
+
+A large shmem folio which is swapped out leaves one swap entry in the page
+cache for all of its pages.  That entry holds the swap slot of the folio's
+first page.  Two places use that slot for every page of the entry:
+
+- mincore() gives every page of the folio the answer for its first page.
+
+- MADV_WILLNEED reads in the first page only.  For a 2M tmpfs folio that
+  is 4K of the 2M which was asked for.
+
+Both date from v6.12, which began to swap out large shmem folios in one
+piece, and both need CONFIG_THP_SWAP.
+
+Patch 1 adds a selftest for each.  Patch 2 is Hang Zhengyang's fix for
+mincore() and patch 3 fixes MADV_WILLNEED.  The tests come first, so
+check_tmpfs_huge_swapped fails until patch 2 and check_tmpfs_huge_willneed
+fails until patch 3.
+
+
+This patch (of 3):
+
+Add two tests.  Each swaps out one PMD-sized folio of a tmpfs which is
+mounted with huge=always, then uses MADV_WILLNEED on it.
+
+check_tmpfs_huge_swapped: a page which mincore() reports resident must not
+take a major fault when it is read.  This fails until "mm/mincore: check
+each page's own swap slot in a large shmem entry".
+
+check_tmpfs_huge_willneed: after MADV_WILLNEED on the middle half of the
+folio, and then on all of it, mincore() must report every page of the
+range resident within a second, and reading the pages must take no major
+fault.  This fails until "mm/madvise: make MADV_WILLNEED read all of a
+large shmem swap entry".
+
+Both need root and free swap.  They skip if the folio was not written to
+swap in one piece, which they know from thp_swpout in /proc/vmstat.  That
+is the case without CONFIG_THP_SWAP, and when zswap takes the folio.
+
+A swap device which is not synchronous leaves the folio in the swap cache
+after the write.  The tests then ask memory.reclaim of their own cgroup to
+free it, and skip if it stays.
+
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Baolin Wang <baolin.wang@linux.alibaba.com>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Hang Zhengyang <hang.zhengyang1010@gmail.com>
+Cc: Hugh Dickins <hughd@google.com>
+Cc: Kairui Song <kasong@tencent.com>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Lorenzo Stoakes <ljs@kernel.org>
+Cc: Shuah Khan <shuah@kernel.org>
+---
+The tests have not run.  The file was compiled with gcc -Wall against the
+mm-new 43e4338eed2d headers and run as root on a machine with no swap,
+where both new tests skip ("not enough free swap") and the five old tests
+give the same results as the unpatched file (four pass, check_huge_pages
+skips).  Nothing after the swap check has ever executed: the mount, the
+swap-out, MADV_WILLNEED and both checks.  No kernel was built or booted.
+
+FOR THE TESTING CHAT
+
+Config: CONFIG_TRANSPARENT_HUGEPAGE, CONFIG_THP_SWAP, CONFIG_TMPFS,
+CONFIG_ZRAM, CONFIG_MEMCG.  zswap off.  x86_64 with 4K pages.
+
+Run 1, zram:
+
+	modprobe zram
+	echo 256M > /sys/block/zram0/disksize
+	mkswap /dev/zram0 && swapon /dev/zram0
+	make -C tools/testing/selftests/mincore
+	tools/testing/selftests/mincore/mincore_selftest
+
+on three kernels.  Expected:
+
+mm-new plus this patch:
+	not ok check_tmpfs_huge_swapped ("511 of 512 pages were reported
+		resident and then took a major fault")
+	not ok check_tmpfs_huge_willneed (only the "Major faults" line:
+		mincore() is wrong, so the two resident counts pass)
+
+plus mm-mincore-check-each-pages-own-swap-slot-in-a-large-shmem-entry.patch:
+	ok check_tmpfs_huge_swapped
+	not ok check_tmpfs_huge_willneed ("0 of 256 pages of the middle
+		half are resident after MADV_WILLNEED", "1 of 512 pages
+		are resident after MADV_WILLNEED" and the "Major faults"
+		line), after about two seconds
+
+plus mm-madvise-make-madv_willneed-read-all-of-a-large-shmem-swap-entry.patch:
+	ok for both, neither skipped, and they should take well under a
+		second each
+
+Run 2, the same three kernels with swap on a virtio disk or a loop device
+in place of zram.  The same ok and not ok results are expected.  Swap
+readahead will make the count in the check_tmpfs_huge_swapped message
+smaller than 511.  If the tests skip with "can't get the folio swapped
+out and out of the swap cache", say so: the memory.reclaim step did not
+work and the test needs another way.
+
+Controls, on the kernel with all three patches and zram:
+
+- swapoff -a: both tests skip with "not enough free swap".
+- echo deny > /sys/kernel/mm/transparent_hugepage/shmem_enabled: both
+  skip with "tmpfs did not allocate a PMD-sized folio".
+
+Report any skip in runs 1 and 2 with its message, and the whole output of
+any result which differs from the above.
+
+ tools/testing/selftests/mincore/mincore_selftest.c |  302 +++++++++++
+ 1 file changed, 302 insertions(+)
+
+--- a/tools/testing/selftests/mincore/mincore_selftest.c~selftests-mincore-test-swapped-out-large-tmpfs-folios
++++ a/tools/testing/selftests/mincore/mincore_selftest.c
+@@ -12,6 +12,9 @@
+ #include <unistd.h>
+ #include <stdlib.h>
+ #include <sys/mman.h>
++#include <sys/mount.h>
++#include <sys/resource.h>
++#include <sys/stat.h>
+ #include <string.h>
+ #include <fcntl.h>
+ 
+@@ -358,4 +361,303 @@ TEST(check_tmpfs_mmap)
+ 	free(vec);
+ }
+ 
++/* Don't swap out more than this for the huge tmpfs tests */
++#define TMPFS_HUGE_MAX (32 * MB)
++
++static unsigned long read_value(const char *path, const char *key)
++{
++	unsigned long val = 0;
++	char line[128];
++	FILE *f;
++
++	f = fopen(path, "r");
++	if (!f)
++		return 0;
++	while (fgets(line, sizeof(line), f)) {
++		if (strncmp(line, key, strlen(key)))
++			continue;
++		val = strtoul(line + strlen(key), NULL, 10);
++		break;
++	}
++	fclose(f);
++	return val;
++}
++
++static long major_faults(void)
++{
++	struct rusage ru;
++
++	if (getrusage(RUSAGE_SELF, &ru))
++		return -1;
++	return ru.ru_majflt;
++}
++
++static unsigned long nr_resident(void *addr, unsigned long size,
++				 unsigned char *vec)
++{
++	unsigned long i, nr = 0;
++
++	if (mincore(addr, size, vec))
++		return -1UL;
++	for (i = 0; i < size / sysconf(_SC_PAGESIZE); i++)
++		nr += vec[i] & 1;
++	return nr;
++}
++
++/*
++ * MADV_WILLNEED only starts the reads: wait up to one second for all of the
++ * range to become resident.  Returns the number of pages which are.
++ */
++static unsigned long willneed(void *addr, unsigned long size,
++			      unsigned char *vec)
++{
++	unsigned long nr = size / sysconf(_SC_PAGESIZE);
++	unsigned long resident = 0;
++	int i;
++
++	if (madvise(addr, size, MADV_WILLNEED))
++		return -1UL;
++	for (i = 0; i < 100; i++) {
++		resident = nr_resident(addr, size, vec);
++		if (resident == nr)
++			break;
++		usleep(10000);
++	}
++	return resident;
++}
++
++/*
++ * A folio which was written to a swap device that is not synchronous stays
++ * in the swap cache until something reclaims it.  Ask for that.
++ */
++static void reclaim_own_cgroup(unsigned long size)
++{
++	char line[256] = "", path[300];
++	FILE *f;
++
++	f = fopen("/proc/self/cgroup", "r");
++	if (!f)
++		return;
++	while (fgets(line, sizeof(line), f) && strncmp(line, "0::", 3))
++		line[0] = '\0';
++	fclose(f);
++	if (!line[0])
++		return;
++	line[strcspn(line, "\n")] = '\0';
++	snprintf(path, sizeof(path), "/sys/fs/cgroup%s/memory.reclaim",
++		 line + 3);
++
++	f = fopen(path, "w");
++	if (!f)
++		return;
++	/* An error only says that less than @size was reclaimed */
++	fprintf(f, "%lu swappiness=200", size);
++	fclose(f);
++}
++
++/*
++ * Map a new file of one PMD-sized folio on a tmpfs which is mounted with
++ * huge=always, fill it, and get it swapped out and out of the swap cache.
++ * Page i is filled with the byte i + 1.
++ *
++ * Returns NULL, with the reason in @why, if that cannot be done here.
++ */
++static unsigned char *tmpfs_huge_swapped_out(unsigned long *sizep,
++					     unsigned char *vec,
++					     const char **why)
++{
++	unsigned long page_size = sysconf(_SC_PAGESIZE);
++	char dir[] = "/tmp/mincore-XXXXXX";
++	unsigned long size, thp_swpout, i;
++	unsigned char *addr;
++	struct stat st;
++	void *area;
++	int fd;
++
++	size = read_value("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size",
++			  "");
++	if (!size || size > TMPFS_HUGE_MAX) {
++		*why = "no PMD-sized huge pages, or they are too big";
++		return NULL;
++	}
++	if (read_value("/proc/meminfo", "SwapFree:") < 2 * size / 1024) {
++		*why = "not enough free swap";
++		return NULL;
++	}
++
++	if (!mkdtemp(dir)) {
++		*why = "mkdtemp() failed";
++		return NULL;
++	}
++	if (mount("tmpfs", dir, "tmpfs", 0, "huge=always")) {
++		rmdir(dir);
++		*why = "can't mount a tmpfs with huge=always";
++		return NULL;
++	}
++	fd = open(dir, O_TMPFILE | O_RDWR, 0600);
++	umount2(dir, MNT_DETACH);
++	rmdir(dir);
++	if (fd < 0 || ftruncate(fd, size)) {
++		*why = "can't create the file";
++		goto fail;
++	}
++
++	/* A fault only gets a PMD-sized folio in a PMD-aligned mapping */
++	area = mmap(NULL, 2 * size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS,
++		    -1, 0);
++	if (area == MAP_FAILED) {
++		*why = "mmap() failed";
++		goto fail;
++	}
++	addr = (void *)(((unsigned long)area + size - 1) & ~(size - 1));
++	addr = mmap(addr, size, PROT_READ | PROT_WRITE,
++		    MAP_SHARED | MAP_FIXED, fd, 0);
++	if (addr == MAP_FAILED) {
++		*why = "mmap() failed";
++		goto fail;
++	}
++
++	/* The first write must have allocated the whole file */
++	addr[0] = 1;
++	if (fstat(fd, &st) || (unsigned long)st.st_blocks * 512 < size) {
++		*why = "tmpfs did not allocate a PMD-sized folio";
++		goto fail;
++	}
++	close(fd);
++	for (i = 0; i < size / page_size; i++)
++		memset(addr + i * page_size, i + 1, page_size);
++
++	/* MADV_PAGEOUT only starts the write: wait up to one second */
++	thp_swpout = read_value("/proc/vmstat", "thp_swpout ");
++	for (i = 0; i < 100; i++) {
++		madvise(addr, size, MADV_PAGEOUT);
++		if (!nr_resident(addr, size, vec))
++			break;
++		if (i % 20 == 10)
++			reclaim_own_cgroup(2 * size);
++		usleep(10000);
++	}
++	if (i == 100) {
++		*why = "can't get the folio swapped out and out of the swap cache";
++		return NULL;
++	}
++	if (read_value("/proc/vmstat", "thp_swpout ") == thp_swpout) {
++		*why = "the folio was not written to swap in one piece";
++		return NULL;
++	}
++
++	*sizep = size;
++	return addr;
++fail:
++	if (fd >= 0)
++		close(fd);
++	return NULL;
++}
++
++/*
++ * A large tmpfs folio which was swapped out has one swap entry in the page
++ * cache for all of its pages.  mincore() must still look at each page's own
++ * swap slot: a page which it reports resident must not need a read from
++ * the swap device.
++ *
++ * MADV_WILLNEED is only used to get some of the pages back into the swap
++ * cache.  How many it brings back does not matter here.
++ */
++TEST(check_tmpfs_huge_swapped)
++{
++	unsigned long page_size = sysconf(_SC_PAGESIZE);
++	unsigned long nr_wrong = 0;
++	unsigned long size, nr, i;
++	unsigned char *vec, *addr;
++	const char *why;
++	long faults;
++
++	vec = calloc(TMPFS_HUGE_MAX / page_size, sizeof(unsigned char));
++	ASSERT_NE(NULL, vec) {
++		TH_LOG("Can't allocate array");
++	}
++	addr = tmpfs_huge_swapped_out(&size, vec, &why);
++	if (!addr)
++		SKIP(goto out_free, "%s", why);
++	nr = size / page_size;
++
++	/* MADV_WILLNEED only starts the reads: wait up to one second */
++	ASSERT_EQ(0, madvise(addr, size, MADV_WILLNEED));
++	for (i = 0; i < 100; i++) {
++		ASSERT_EQ(0, mincore(addr, size, vec));
++		if (vec[0] & 1)
++			break;
++		usleep(10000);
++	}
++	if (i == 100)
++		SKIP(goto out_unmap, "MADV_WILLNEED did not bring the first page back");
++
++	for (i = 0; i < nr; i++) {
++		faults = major_faults();
++		ASSERT_EQ((unsigned char)(i + 1), addr[i * page_size]) {
++			TH_LOG("Wrong data in page %lu", i);
++		}
++		if ((vec[i] & 1) && major_faults() != faults)
++			nr_wrong++;
++	}
++	EXPECT_EQ(0, nr_wrong) {
++		TH_LOG("%lu of %lu pages were reported resident and then took a major fault",
++		       nr_wrong, nr);
++	}
++
++out_unmap:
++	munmap(addr, size);
++out_free:
++	free(vec);
++}
++
++/*
++ * MADV_WILLNEED on a swapped-out large tmpfs folio must read in every page
++ * which it was asked for, not only the first page of the folio.
++ */
++TEST(check_tmpfs_huge_willneed)
++{
++	unsigned long page_size = sysconf(_SC_PAGESIZE);
++	unsigned long size, nr, i, resident;
++	unsigned char *vec, *addr;
++	const char *why;
++	long faults;
++
++	vec = calloc(TMPFS_HUGE_MAX / page_size, sizeof(unsigned char));
++	ASSERT_NE(NULL, vec) {
++		TH_LOG("Can't allocate array");
++	}
++	addr = tmpfs_huge_swapped_out(&size, vec, &why);
++	if (!addr)
++		SKIP(goto out_free, "%s", why);
++	nr = size / page_size;
++
++	/* A range which starts and ends in the middle of the folio */
++	resident = willneed(addr + size / 4, size / 2, vec);
++	EXPECT_EQ(nr / 2, resident) {
++		TH_LOG("%lu of %lu pages of the middle half are resident after MADV_WILLNEED",
++		       resident, nr / 2);
++	}
++
++	resident = willneed(addr, size, vec);
++	EXPECT_EQ(nr, resident) {
++		TH_LOG("%lu of %lu pages are resident after MADV_WILLNEED",
++		       resident, nr);
++	}
++
++	faults = major_faults();
++	for (i = 0; i < nr; i++) {
++		ASSERT_EQ((unsigned char)(i + 1), addr[i * page_size]) {
++			TH_LOG("Wrong data in page %lu", i);
++		}
++	}
++	EXPECT_EQ(faults, major_faults()) {
++		TH_LOG("Major faults on pages which MADV_WILLNEED was asked to read in");
++	}
++
++	munmap(addr, size);
++out_free:
++	free(vec);
++}
++
+ TEST_HARNESS_MAIN
+_
