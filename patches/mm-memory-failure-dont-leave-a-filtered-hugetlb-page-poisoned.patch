@@ -20,6 +20,13 @@ kernel with page checking enabled (CONFIG_DEBUG_VM, init_on_alloc,
 init_on_free) quietly discards the allocated block and retries, so the
 memory is lost.  Other kernels hand the page out with PG_hwpoison set.
 
+The filter paths undo hugetlb_update_hwpoison() with
+folio_clear_hugetlb_hwpoison().  That function is for a folio which is
+being freed to the page allocator: it moves PG_hwpoison to the raw error
+pages, and it does nothing if the folio's vmemmap is optimized or
+HPG_raw_hwp_unreliable is set.  Add hugetlb_undo_hwpoison(), which removes
+what hugetlb_update_hwpoison() added, and use it at both places.
+
 A/B testing result: the same hwpoison filter rejected injections into four
 distinct HugeTLB folios on adjacent A and B kernels.  On A, injections
 into the head of both a free and a mapped folio left KPF_HWPOISON set.  On
@@ -29,45 +36,32 @@ head cases.
 
 Fixes: 161df60e9e89 ("mm, hwpoison, hugetlb: support saving mechanism of raw error pages")
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Acked-by: Muchun Song (ByteDance) <muchun.song@linux.dev>
 Cc: Miaohe Lin <linmiaohe@huawei.com>
 Cc: Naoya Horiguchi <nao.horiguchi@gmail.com>
-Cc: Muchun Song <muchun.song@linux.dev>
 Cc: Oscar Salvador <osalvador@suse.de>
 Cc: David Hildenbrand <david@kernel.org>
 
- mm/memory-failure.c |   36 ++++++++++++++++++++++++++++++++++--
- 1 file changed, 34 insertions(+), 2 deletions(-)
+ mm/memory-failure.c |   23 +++++++++++++++++++++--
+ 1 file changed, 21 insertions(+), 2 deletions(-)
 
 --- a/mm/memory-failure.c~mm-memory-failure-dont-leave-a-filtered-hugetlb-page-poisoned
 +++ a/mm/memory-failure.c
-@@ -2003,6 +2003,38 @@ static int hugetlb_update_hwpoison(struc
+@@ -2003,6 +2003,25 @@ static int hugetlb_update_hwpoison(struc
  	return ret;
  }
  
-+/**
-+ * hugetlb_undo_hwpoison - undo hugetlb_update_hwpoison() for a filtered error
-+ * @folio: the hugetlb folio which hugetlb_update_hwpoison() marked
-+ *
-+ * hwpoison_filter() rejected the error for which hugetlb_update_hwpoison()
-+ * returned 0.  @folio was not poisoned before that call, so all of the
-+ * HWPoison state which it has now came from that call.  Remove it.
-+ *
-+ * folio_clear_hugetlb_hwpoison() must not be used for this.  It is for a
-+ * folio which is being freed to the page allocator: it moves PG_hwpoison to
-+ * the raw error pages, and it does nothing if the folio's vmemmap is
-+ * optimized.  Here @folio stays a hugetlb folio.  Only its first four struct
-+ * pages are written and those are never in the shared vmemmap tail page.
-+ *
-+ * The rejected error was not added to num_poisoned_pages, so it is not
-+ * subtracted here.
-+ *
-+ * Context: The caller holds mf_mutex, and either a reference on @folio or
-+ * hugetlb_lock.
++/*
++ * hwpoison_filter() rejected the error which hugetlb_update_hwpoison() just
++ * recorded.  The folio was not poisoned before that, so clear all of its
++ * HWPoison state.  The error was not counted in num_poisoned_pages.
 + */
 +static void hugetlb_undo_hwpoison(struct folio *folio)
 +{
 +	struct raw_hwp_page *p, *next;
 +	struct llist_node *head;
++
++	lockdep_assert_held(&mf_mutex);
 +
 +	head = llist_del_all(raw_hwp_list_head(folio));
 +	llist_for_each_entry_safe(p, next, head, node)
@@ -79,7 +73,7 @@ Cc: David Hildenbrand <david@kernel.org>
  static unsigned long folio_free_raw_hwp(struct folio *folio, bool move_flag)
  {
  	/*
-@@ -2076,7 +2108,7 @@ static int get_huge_page_for_hwpoison(un
+@@ -2076,7 +2095,7 @@ static int get_huge_page_for_hwpoison(un
  	 * and reuse.
  	 */
  	if (ret == MF_HUGETLB_FREED && hwpoison_filter(page)) {
@@ -88,7 +82,7 @@ Cc: David Hildenbrand <david@kernel.org>
  		ret = MF_HUGETLB_FILTERED;
  		goto out_unlock;
  	}
-@@ -2164,7 +2196,7 @@ retry:
+@@ -2164,7 +2183,7 @@ retry:
  	folio_lock(folio);
  
  	if (hwpoison_filter(p)) {
