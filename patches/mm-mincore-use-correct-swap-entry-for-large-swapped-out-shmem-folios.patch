@@ -1,0 +1,131 @@
+From: "Lorenzo Stoakes (ARM)" <ljs@kernel.org>
+Subject: mm/mincore: use correct swap entry for large swapped out shmem folios
+Date: Mon, 07 Dec 2026 20:16:27 +0000
+
+A swapped out large shmem folio is stored in the page cache as a single
+multi-index entry, which however contains the swap entry of its first page
+only.
+
+mincore_page() as a result incorrectly looks up this entry for every page
+in the folio's range and checks the swap cache for the first entry only,
+thus misreporting residency.
+
+This is an issue as the swap cache may contain only some of the folio's
+pages if it is partially swapped in.
+
+For instance, madvise(..., MADV_WILLNEED) could read in only the first
+page of a folio, after which mincore() reports the entire range as
+resident.
+
+Fix this by introducing shmem_swap_entry() and using it in mincore_page().
+
+This function looks up the entry and its order under the i_pages lock and
+offsets the swap entry to that of the page at the specified index.
+
+Link: https://patch.msgid.link/20261207-fix-mincore-large-shmem-swap-v1-1-a6b7a0e56ad4@kernel.org
+Fixes: 809bc86517cc ("mm: shmem: support large folio swap out")
+Signed-off-by: Lorenzo Stoakes (ARM) <ljs@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reported-by: Hang Zhengyang <hang.zhengyang1010@gmail.com>
+Closes: https://lore.kernel.org/all/20261206042154.2023282-1-hang.zhengyang1010@gmail.com/
+Reviewed-by: Rik van Riel <riel@surriel.com>
+Cc: Hugh Dickins <hughd@google.com>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Baolin Wang <baolin.wang@linux.alibaba.com>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Suren Baghdasaryan <surenb@google.com>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Pedro Falcato <pfalcato@suse.de>
+Cc: Jann Horn <jannh@google.com>
+Cc: <stable@vger.kernel.org>
+
+ include/linux/shmem_fs.h |    1 
+ mm/mincore.c             |    5 +++
+ mm/shmem.c               |   48 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 53 insertions(+), 1 deletion(-)
+
+--- a/include/linux/shmem_fs.h~mm-mincore-use-correct-swap-entry-for-large-swapped-out-shmem-folios
++++ a/include/linux/shmem_fs.h
+@@ -171,6 +171,7 @@ static inline void shmem_uncharge(struct
+ #endif
+ extern unsigned long shmem_partial_swap_usage(struct address_space *mapping,
+ 						pgoff_t start, pgoff_t end);
++softleaf_t shmem_swap_entry(struct address_space *mapping, pgoff_t index);
+ 
+ /* Flag allocation requirements to shmem_get_folio */
+ enum sgp_type {
+--- a/mm/mincore.c~mm-mincore-use-correct-swap-entry-for-large-swapped-out-shmem-folios
++++ a/mm/mincore.c
+@@ -107,9 +107,12 @@ static unsigned char mincore_page(struct
+ 		return 0;
+ 
+ 	if (xa_is_value(folio)) {
++		softleaf_t entry;
++
+ 		if (!shmem_mapping(mapping))
+ 			return 0;
+-		return mincore_swap(radix_to_swp_entry(folio), true);
++		entry = shmem_swap_entry(mapping, index);
++		return mincore_swap(entry, true);
+ 	}
+ 	present = folio_test_uptodate(folio);
+ 	folio_put(folio);
+--- a/mm/shmem.c~mm-mincore-use-correct-swap-entry-for-large-swapped-out-shmem-folios
++++ a/mm/shmem.c
+@@ -1238,6 +1238,54 @@ static bool shmem_free_swap(struct addre
+ 	return nr_pages;
+ }
+ 
++/* Get raw softleaf entry at specified index, and the order of the entry. */
++static softleaf_t __shmem_softleaf_entry(struct address_space *mapping,
++		pgoff_t index, int *order)
++{
++	softleaf_t softleaf = softleaf_mk_none();
++	XA_STATE(xas, &mapping->i_pages, index);
++	void *entry;
++
++	*order = 0;
++
++	xas_lock_irq(&xas);
++	entry = xas_load(&xas);
++	if (xa_is_value(entry)) {
++		softleaf = radix_to_swp_entry(entry);
++		*order = xas_get_order(&xas);
++	}
++	xas_unlock_irq(&xas);
++
++	return softleaf;
++}
++
++/**
++ * shmem_swap_entry() - Look up the softleaf entry backing a page of a
++ * swapped out shmem mapping.
++ * @mapping: The shmem mapping.
++ * @index: The page offset within @mapping.
++ *
++ * Large swapped-out folios comprise single entries in the mapping spanning the
++ * folio's range, so account for this by offsetting into the entry as necessary.
++ *
++ * Return: The swap entry of the page at @index, a swapin-error marker if one is
++ * present there, or an empty entry if it is not swapped out.
++ */
++softleaf_t shmem_swap_entry(struct address_space *mapping, pgoff_t index)
++{
++	int order;
++	const softleaf_t entry = __shmem_softleaf_entry(mapping, index, &order);
++	const unsigned long nr_pages = 1UL << order;
++	pgoff_t offset;
++
++	if (!softleaf_is_swap(entry))
++		return entry;
++
++	/* The entry is that of the first page in the range, so offset it. */
++	offset = swp_offset(entry) + index - ALIGN_DOWN(index, nr_pages);
++	return swp_entry(swp_type(entry), offset);
++}
++
+ /*
+  * Determine (in bytes) how many of the shmem object's pages mapped by the
+  * given offsets are swapped out.
+_
