@@ -1,0 +1,160 @@
+From: "Kiryl Shutsemau (Meta)" <kas@kernel.org>
+Subject: mm/shmem: skip fault-around during hole punch
+Date: Mon,  7 Dec 2026 15:08:03 -0800
+
+While punching a shmem/tmpfs hole, page faults in the range wait in
+shmem_fault() for the hole punch to finish. Read faults try fault-around
+first, though: filemap_map_pages() maps the faulting page and the pages
+around it while they are still in the page cache, and shmem_fault() is
+never called.
+
+A reader that keeps faulting ahead of the hole punch remaps the pages
+before shmem_undo_range() gets to them. The hole punch must then walk the
+file's VMAs to unmap each of these pages, while holding i_rwsem.
+
+Consequently, any user that can read the file can make a hole punch, and
+writers of the file, stall. Many mappings of the file make each walk
+slow: with 20000 of them and such a reader, punching a 64 MiB hole takes
+16 seconds instead of 10 milliseconds.
+
+Give shmem its own ->map_pages() that leaves the fault to shmem_fault()
+when the fault-around range overlaps the hole being punched. shmem_fault()
+then waits if the faulting page is in the hole, and maps only that page
+otherwise.
+
+Like the check in shmem_fault(), the new one can race with a hole punch
+that is just starting. That is fine: racing faults only need to be rare.
+
+Link: https://patch.msgid.link/20261207230805.3005925-1-kas@kernel.org
+Fixes: f00cdc6df7d7 ("shmem: fix faulting into a hole while it's punched")
+Signed-off-by: Kiryl Shutsemau (Meta) <kas@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Hugh Dickins <hughd@google.com>
+Cc: Baolin Wang <baolin.wang@linux.alibaba.com>
+Cc: Matthew Wilcox (Oracle) <willy@infradead.org>
+Cc: Chris Mason <mason@kernel.org>
+Cc: Gregory Price <gourry@gourry.net>
+Cc: <stable@vger.kernel.org>
+
+ mm/shmem.c |   54 ++++++++++++++++++++++++++++++++-------------------
+ 1 file changed, 34 insertions(+), 20 deletions(-)
+
+--- a/mm/shmem.c~mm-shmem-skip-fault-around-during-hole-punch
++++ a/mm/shmem.c
+@@ -2931,13 +2931,28 @@ static int synchronous_wake_function(wai
+ 	return ret;
+ }
+ 
+-static bool __shmem_faults_blocked(struct inode *inode, pgoff_t pgoff)
++static bool __shmem_faults_blocked(struct inode *inode, pgoff_t start,
++				   pgoff_t end)
+ {
+ 	struct shmem_falloc *falloc = inode->i_private;
+ 
+ 	lockdep_assert_held(&inode->i_lock);
+ 	return falloc && falloc->waitq &&
+-	       pgoff >= falloc->start && pgoff < falloc->next;
++	       end >= falloc->start && start < falloc->next;
++}
++
++static bool shmem_faults_blocked(struct inode *inode, pgoff_t start,
++				 pgoff_t end)
++{
++	bool blocked;
++
++	if (likely(!READ_ONCE(inode->i_private)))
++		return false;
++
++	spin_lock(&inode->i_lock);
++	blocked = __shmem_faults_blocked(inode, start, end);
++	spin_unlock(&inode->i_lock);
++	return blocked;
+ }
+ 
+ /*
+@@ -2965,7 +2980,7 @@ static vm_fault_t shmem_falloc_wait(stru
+ 
+ 	spin_lock(&inode->i_lock);
+ 	shmem_falloc = inode->i_private;
+-	if (__shmem_faults_blocked(inode, vmf->pgoff)) {
++	if (__shmem_faults_blocked(inode, vmf->pgoff, vmf->pgoff)) {
+ 		wait_queue_head_t *shmem_falloc_waitq;
+ 		DEFINE_WAIT_FUNC(shmem_fault_wait, synchronous_wake_function);
+ 
+@@ -3025,6 +3040,18 @@ static vm_fault_t shmem_fault(struct vm_
+ 	return ret;
+ }
+ 
++static vm_fault_t shmem_map_pages(struct vm_fault *vmf, pgoff_t start_pgoff,
++				  pgoff_t end_pgoff)
++{
++	struct inode *inode = file_inode(vmf->vma->vm_file);
++
++	/* Leave the hole being punched to shmem_fault(), which waits */
++	if (shmem_faults_blocked(inode, start_pgoff, end_pgoff))
++		return 0;
++
++	return filemap_map_pages(vmf, start_pgoff, end_pgoff);
++}
++
+ unsigned long shmem_get_unmapped_area(struct file *file,
+ 				      unsigned long uaddr, unsigned long len,
+ 				      unsigned long pgoff, unsigned long flags)
+@@ -3456,19 +3483,6 @@ static struct folio *shmem_mfill_folio_a
+ 	return folio;
+ }
+ 
+-static bool shmem_faults_blocked(struct inode *inode, pgoff_t pgoff)
+-{
+-	bool blocked;
+-
+-	if (likely(!READ_ONCE(inode->i_private)))
+-		return false;
+-
+-	spin_lock(&inode->i_lock);
+-	blocked = __shmem_faults_blocked(inode, pgoff);
+-	spin_unlock(&inode->i_lock);
+-	return blocked;
+-}
+-
+ static int shmem_mfill_filemap_add(struct folio *folio,
+ 				   struct vm_area_struct *vma,
+ 				   unsigned long addr)
+@@ -3479,7 +3493,7 @@ static int shmem_mfill_filemap_add(struc
+ 	gfp_t gfp = mapping_gfp_mask(mapping);
+ 	int err;
+ 
+-	if (shmem_faults_blocked(inode, pgoff))
++	if (shmem_faults_blocked(inode, pgoff, pgoff))
+ 		return -EAGAIN;
+ 
+ 	__folio_set_locked(folio);
+@@ -3521,7 +3535,7 @@ static struct folio *shmem_get_folio_noa
+ 	struct folio *folio;
+ 	int err;
+ 
+-	if (shmem_faults_blocked(inode, pgoff))
++	if (shmem_faults_blocked(inode, pgoff, pgoff))
+ 		return ERR_PTR(-EAGAIN);
+ 
+ 	err = shmem_get_folio(inode, pgoff, 0, &folio, SGP_NOALLOC);
+@@ -5614,7 +5628,7 @@ static const struct super_operations shm
+ 
+ static const struct vm_operations_struct shmem_vm_ops = {
+ 	.fault		= shmem_fault,
+-	.map_pages	= filemap_map_pages,
++	.map_pages	= shmem_map_pages,
+ #ifdef CONFIG_NUMA
+ 	.set_policy     = shmem_set_policy,
+ 	.get_policy     = shmem_get_policy,
+@@ -5626,7 +5640,7 @@ static const struct vm_operations_struct
+ 
+ static const struct vm_operations_struct shmem_anon_vm_ops = {
+ 	.fault		= shmem_fault,
+-	.map_pages	= filemap_map_pages,
++	.map_pages	= shmem_map_pages,
+ #ifdef CONFIG_NUMA
+ 	.set_policy     = shmem_set_policy,
+ 	.get_policy     = shmem_get_policy,
+_
