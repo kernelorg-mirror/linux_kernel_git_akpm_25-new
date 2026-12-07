@@ -17,34 +17,30 @@ first page.  Two places use that slot for every page of the entry:
 Both date from v6.12, which began to swap out large shmem folios in one
 piece, and both need CONFIG_THP_SWAP.
 
-Patch 1 adds a selftest for each.  Patch 2 is Hang Zhengyang's fix for
-mincore() and patch 3 fixes MADV_WILLNEED.  The tests come first, so
-check_tmpfs_huge_swapped fails until patch 2 and check_tmpfs_huge_willneed
-fails until patch 3.
+Patches 1 and 2 add selftests.  Patch 3 is Hang Zhengyang's fix for
+mincore() and patch 4 fixes MADV_WILLNEED.  The tests come first, so the
+test of patch 1 fails until patch 3 and the tests of patch 2 fail until
+patch 4.
 
 
-This patch (of 3):
+This patch (of 4):
 
-Add two tests.  Each swaps out one PMD-sized folio of a tmpfs which is
-mounted with huge=always, then uses MADV_WILLNEED on it.
+Add check_tmpfs_huge_swapped.  It swaps out one PMD-sized folio of a tmpfs
+which is mounted with huge=always, uses MADV_WILLNEED to get some of it
+back into the swap cache, and then reads every page.  A page which
+mincore() reported resident must not take a major fault.
 
-check_tmpfs_huge_swapped: a page which mincore() reports resident must not
-take a major fault when it is read.  This fails until "mm/mincore: check
-each page's own swap slot in a large shmem entry".
+This fails until "mm/mincore: check each page's own swap slot in a large
+shmem entry".
 
-check_tmpfs_huge_willneed: after MADV_WILLNEED on the middle half of the
-folio, and then on all of it, mincore() must report every page of the
-range resident within a second, and reading the pages must take no major
-fault.  This fails until "mm/madvise: make MADV_WILLNEED read all of a
-large shmem swap entry".
+The test needs root and free swap.  It skips if the folio was not written
+to swap in one piece, which it knows from thp_swpout in /proc/vmstat.
+That is the case without CONFIG_THP_SWAP, and when zswap takes the folio.
 
-Both need root and free swap.  They skip if the folio was not written to
-swap in one piece, which they know from thp_swpout in /proc/vmstat.  That
-is the case without CONFIG_THP_SWAP, and when zswap takes the folio.
-
-A swap device which is not synchronous leaves the folio in the swap cache
-after the write.  The tests then ask memory.reclaim of their own cgroup to
-free it, and skip if it stays.
+It also skips if the folio is still in memory a second after
+MADV_PAGEOUT.  A swap device which is not synchronous keeps the folio in
+the swap cache after the write, so in practice the test needs swap on
+zram.
 
 Cc: Baolin Wang <baolin.wang@linux.alibaba.com>
 Cc: David Hildenbrand <david@kernel.org>
@@ -55,57 +51,60 @@ Cc: Liam R. Howlett <liam@infradead.org>
 Cc: Lorenzo Stoakes <ljs@kernel.org>
 Cc: Shuah Khan <shuah@kernel.org>
 ---
-The tests have not run.  The file was compiled with gcc -Wall against the
-mm-new 43e4338eed2d headers and run as root on a machine with no swap,
-where both new tests skip ("not enough free swap") and the five old tests
-give the same results as the unpatched file (four pass, check_huge_pages
-skips).  Nothing after the swap check has ever executed: the mount, the
-swap-out, MADV_WILLNEED and both checks.  No kernel was built or booted.
+The check has not run.  The file was compiled with gcc -Wall against the
+mm-new 43e4338eed2d headers and run as root on a machine with no swap (a
+6.18 kernel).  The new test skips there ("not enough free swap") and the
+five old tests give the same results as the unpatched file (four pass,
+check_huge_pages skips).  A scratch build without the free swap check got
+as far as MADV_PAGEOUT on that machine: the mount, the mapping, the
+PMD-sized folio and the fill worked, and it skipped with "the folio stays
+in memory".  Nothing after the swap-out has ever executed.  No kernel was
+built or booted.
 
 FOR THE TESTING CHAT
 
-Config: CONFIG_TRANSPARENT_HUGEPAGE, CONFIG_THP_SWAP, CONFIG_TMPFS,
-CONFIG_ZRAM, CONFIG_MEMCG.  zswap off.  x86_64 with 4K pages.
+This plan covers the whole series.
 
-Run 1, zram:
+Config: CONFIG_TRANSPARENT_HUGEPAGE, CONFIG_THP_SWAP, CONFIG_TMPFS,
+CONFIG_ZRAM.  zswap off.  x86_64 with 4K pages.
+
+Swap on zram:
 
 	modprobe zram
 	echo 256M > /sys/block/zram0/disksize
 	mkswap /dev/zram0 && swapon /dev/zram0
 	make -C tools/testing/selftests/mincore
+	make -C tools/testing/selftests/mm
 	tools/testing/selftests/mincore/mincore_selftest
+	tools/testing/selftests/mm/madv_willneed
 
 on three kernels.  Expected:
 
-mm-new plus this patch:
+mm-new plus the two selftest patches:
 	not ok check_tmpfs_huge_swapped ("511 of 512 pages were reported
 		resident and then took a major fault")
-	not ok check_tmpfs_huge_willneed (only the "Major faults" line:
-		mincore() is wrong, so the two resident counts pass)
+	not ok tmpfs_huge_whole ("511 pages took a major fault after
+		MADV_WILLNEED")
+	not ok tmpfs_huge_from_middle ("16 of the 16 pages after the large
+		folio took a major fault", and "N pages of the large folio
+		took a major fault" with N up to 256)
 
 plus mm-mincore-check-each-pages-own-swap-slot-in-a-large-shmem-entry.patch:
 	ok check_tmpfs_huge_swapped
-	not ok check_tmpfs_huge_willneed ("0 of 256 pages of the middle
-		half are resident after MADV_WILLNEED", "1 of 512 pages
-		are resident after MADV_WILLNEED" and the "Major faults"
-		line), after about two seconds
+	not ok for the two madv_willneed tests, as above
 
 plus mm-madvise-make-madv_willneed-read-all-of-a-large-shmem-swap-entry.patch:
-	ok for both, neither skipped, and they should take well under a
+	ok for all three, none skipped, and they should take well under a
 		second each
 
-Run 2, the same three kernels with swap on a virtio disk or a loop device
-in place of zram.  The same ok and not ok results are expected.  Swap
-readahead will make the count in the check_tmpfs_huge_swapped message
-smaller than 511.  If the tests skip with "can't get the folio swapped
-out and out of the swap cache", say so: the memory.reclaim step did not
-work and the test needs another way.
+Controls, on the kernel with all four patches:
 
-Controls, on the kernel with all three patches and zram:
+- swapoff -a: all three tests skip with "not enough free swap".
+- echo deny > /sys/kernel/mm/transparent_hugepage/shmem_enabled, with
+  swap on zram: all three skip with "tmpfs did not allocate a PMD-sized
+  folio".
+- swap on a virtio disk or a loop device in place of zram: all three are
+  expected to skip because the folio (or the pages) "stay in memory".
 
-- swapoff -a: both tests skip with "not enough free swap".
-- echo deny > /sys/kernel/mm/transparent_hugepage/shmem_enabled: both
-  skip with "tmpfs did not allocate a PMD-sized folio".
-
-Report any skip in runs 1 and 2 with its message, and the whole output of
-any result which differs from the above.
+Report any skip in the zram runs with its message, and the whole output
+of any result which differs from the above.
