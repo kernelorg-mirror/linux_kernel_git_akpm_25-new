@@ -1,0 +1,81 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: mm-mincore-check-each-pages-own-swap-slot-in-a-large-shmem-entry-fix
+Date: Sun, 06 Dec 2026 20:45:00 -0800
+
+look the entry up once in mincore_page(), and check its order
+
+Sashiko found three problems with the second, lockless lookup in
+mincore_shmem_entry() [1]:
+
+- The entry can be replaced between xas_load() and xas_get_order().  If an
+  order-0 swap entry is replaced by a large folio, xas_get_order() takes
+  the folio's sibling slots for the swap entry's, and mincore() looks at a
+  swap slot which is not this page's.  That slot can be another file's.
+  If it is past the end of the swap device, get_swap_device() logs "Bad
+  swap offset entry".
+
+- If the large entry is split between the two lookups, the page gets the
+  answer for the entry's first page.  That is the bug which this patch
+  fixes.
+
+- Every swapped-out shmem page is looked up twice.
+
+So look the entry up once.  mincore_get_entry() is filemap_get_entry()
+which also reads the order of a shadow or swap entry and then looks at the
+entry again.  If the entry has changed, it starts over.
+
+A lookup which runs while shmem_split_large_entry() is splitting the entry
+can still get the swap slot of another page of the same large entry,
+because the new entries hold the old swap value until the split has stored
+their own.  Closing that needs the xa_lock for every swapped-out page,
+which isn't worth it: the slot is always one of that entry's own, the next
+call gets it right, and mincore()'s answer can be stale by the time it
+returns anyway.
+
+Link: https://sashiko.dev/#/patchset/20261206042154.2023282-1-hang.zhengyang1010@gmail.com?part=1 [1]
+Cc: Hang Zhengyang <hang.zhengyang1010@gmail.com>
+Cc: Lorenzo Stoakes <ljs@kernel.org>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Suren Baghdasaryan <surenb@google.com>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Pedro Falcato <pfalcato@suse.de>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Jann Horn <jannh@google.com>
+Cc: Hugh Dickins <hughd@google.com>
+Cc: Baolin Wang <baolin.wang@linux.alibaba.com>
+Cc: Kairui Song <kasong@tencent.com>
+Cc: Kefeng Wang <wangkefeng.wang@huawei.com>
+Cc: Usama Arif <usama.arif@linux.dev>
+Cc: Matthew Wilcox <willy@infradead.org>
+---
+Not compiled and not tested.  It applies on top of
+mm-mincore-check-each-pages-own-swap-slot-in-a-large-shmem-entry.patch.
+
+One window is left.  shmem_split_large_entry() splits the entry with
+xas_try_split() and then stores the new swap values, so for a moment the
+new entries all hold the old value.  A lockless lookup at that moment gets
+the slot of another page of the same large entry.  It is always one of
+that entry's own slots.  Only the xa_lock would close this.
+
+shmem_confirm_swap() and shmem_swapin_range() read the order in the same
+way and are not changed here.
+
+FOR THE TESTING CHAT
+
+Kernel: mm-new with this patch.  CONFIG_THP_SWAP=y, CONFIG_ZRAM=y,
+CONFIG_KASAN=y, CONFIG_PROVE_LOCKING=y, CONFIG_ZSWAP off, swap on zram
+only, as for the run of the four patches.
+
+1. tools/testing/selftests/mincore/mincore_selftest as root: all six tests
+   pass, and check_tmpfs_huge_swapped does not skip.
+
+2. If the hook of the earlier run can be reused: replace an order-0 swap
+   entry by an order-5 folio between xas_load() and xas_get_order() in
+   mincore_get_entry().  The lookup must start over, mincore() must give
+   the answer for the folio, and dmesg must not have "Bad swap offset
+   entry".
+
+Control: the same kernel without this patch and without
+mm-mincore-check-each-pages-own-swap-slot-in-a-large-shmem-entry.patch.
+check_tmpfs_huge_swapped fails there.
