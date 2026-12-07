@@ -15,6 +15,13 @@ that slot and moves on to the next entry.
 Read every page of the entry which is in the range, each from its own
 slot, as shmem_swapin_folio() does for a fault.
 
+That needs the order of the entry, which is read under rcu_read_lock()
+only.  The entry can be replaced while its order is read, so look at the
+entry again afterwards and look it up again if it has changed.  Without
+that, an order-0 swap entry which is replaced by a large folio would get
+the folio's order, and MADV_WILLNEED would read swap slots which are not
+this file's.
+
 The range can start in the middle of a large entry.  xas_pause() then
 resumes the walk too far along and skips what follows the entry, so
 restart the walk after the entry with xas_set().
@@ -39,9 +46,39 @@ Cc: Pedro Falcato <pfalcato@suse.de>
 Cc: Shakeel Butt <shakeel.butt@linux.dev>
 Cc: Suren Baghdasaryan <surenb@google.com>
 Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Kefeng Wang <wangkefeng.wang@huawei.com>
+Cc: Shuah Khan <shuah@kernel.org>
+Cc: Usama Arif <usama.arif@linux.dev>
+---
+The second look at the entry came from
+mm-madvise-make-madv_willneed-read-all-of-a-large-shmem-swap-entry-fix.patch.
+It is not compiled and not tested: the testing chat ran this patch without
+it.
 
- mm/madvise.c |   39 ++++++++++++++++++++++++++++-----------
- 1 file changed, 28 insertions(+), 11 deletions(-)
+FOR THE TESTING CHAT
+
+Setup as for the run of the four patches: CONFIG_THP_SWAP=y, CONFIG_ZRAM=y,
+CONFIG_KASAN=y, CONFIG_PROVE_LOCKING=y, CONFIG_ZSWAP off, swap on zram
+only, shmem_enabled=always.  Run tools/testing/selftests/mm/madv_willneed
+as root.
+
+1. mm-new with patch 1 only: tmpfs_huge_whole and tmpfs_huge_from_middle
+   fail.
+
+2. With patches 1 and 2: both pass and neither skips.
+
+3. If the hook of the earlier run can be reused: replace an order-0 swap
+   entry by an order-5 folio between the lookup and xas_get_order() in
+   shmem_swapin_range().  The walk must look the index up again and go on,
+   and dmesg must not have "Bad swap offset entry".
+
+Controls, with patches 1 and 2: after swapoff -a both tests skip with "not
+enough free swap".  With "deny" in
+/sys/kernel/mm/transparent_hugepage/shmem_enabled both skip with "no
+PMD-sized folio was written to swap".
+
+ mm/madvise.c |   45 ++++++++++++++++++++++++++++++++++-----------
+ 1 file changed, 34 insertions(+), 11 deletions(-)
 
 --- a/mm/madvise.c~mm-madvise-make-madv_willneed-read-all-of-a-large-shmem-swap-entry
 +++ a/mm/madvise.c
@@ -65,7 +102,7 @@ Cc: Vlastimil Babka <vbabka@kernel.org>
  
  		if (!xa_is_value(folio))
  			continue;
-@@ -265,18 +268,32 @@ static void shmem_swapin_range(struct vm
+@@ -265,18 +268,38 @@ static void shmem_swapin_range(struct vm
  		if (!softleaf_is_swap(entry))
  			continue;
  
@@ -77,6 +114,12 @@ Cc: Vlastimil Babka <vbabka@kernel.org>
 +		 * the range may start or end in the middle of it.
 +		 */
 +		order = xas_get_order(&xas);
++		/* The entry can be replaced under us: look at it again */
++		smp_rmb();
++		if (xas_reload(&xas) != folio) {
++			xas_reset(&xas);
++			continue;
++		}
 +		first = round_down(xas.xa_index, 1UL << order);
 +		last = min(first + (1UL << order) - 1, end_index);
 +		index = max(first, start_index);

@@ -15,11 +15,23 @@ cache, MADV_WILLNEED on its range makes mincore() report all 512 pages
 resident, but touching page 255 or page 510 still takes a major fault.
 
 Add the page's offset in the entry to the swap slot, as
-shmem_swapin_folio() does, after checking that the entry is still
-there.
+shmem_swapin_folio() does.  For that, mincore_page() needs the order of
+the entry.  mincore_get_entry() is filemap_get_entry() which also reads
+the order of a shadow or swap entry, in the same walk.  The entry can be
+replaced while its order is read, so mincore_get_entry() then looks at the
+entry again, and starts over if it has changed.
+
+A lookup which runs while shmem_split_large_entry() is splitting the entry
+can still get the swap slot of another page of the same large entry,
+because the new entries hold the old swap value until the split has stored
+their own.  Closing that needs the xa_lock for every swapped-out page,
+which isn't worth it: the slot is always one of that entry's own, the next
+call gets it right, and mincore()'s answer can be stale by the time it
+returns anyway.
 
 Found, fixed and tested by Claude Code, I handled the review process.
 
+[akpm@linux-foundation.org: look the entry up once in mincore_page(), and check its order]
 Link: https://patch.msgid.link/20261206042154.2023282-1-hang.zhengyang1010@gmail.com
 Fixes: 809bc86517cc ("mm: shmem: support large folio swap out")
 Signed-off-by: Hang Zhengyang <hang.zhengyang1010@gmail.com>
@@ -37,57 +49,90 @@ Cc: Baolin Wang <baolin.wang@linux.alibaba.com>
 Cc: Kairui Song <kasong@tencent.com>
 Cc: Kefeng Wang <wangkefeng.wang@huawei.com>
 Cc: Usama Arif <usama.arif@linux.dev>
+Cc: Matthew Wilcox (Oracle) <willy@infradead.org>
+Cc: Shuah Khan <shuah@kernel.org>
 Cc: <stable@vger.kernel.org>
 
- mm/mincore.c |   33 ++++++++++++++++++++++++++++++++-
- 1 file changed, 32 insertions(+), 1 deletion(-)
+ mm/mincore.c |   51 +++++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 49 insertions(+), 2 deletions(-)
 
 --- a/mm/mincore.c~mm-mincore-check-each-pages-own-swap-slot-in-a-large-shmem-entry
 +++ a/mm/mincore.c
-@@ -86,6 +86,36 @@ static unsigned char mincore_swap(swp_en
+@@ -86,6 +86,47 @@ static unsigned char mincore_swap(swp_en
  }
  
  /*
-+ * A large shmem swap entry holds the swap slot of its first index. If the
-+ * entry at @index is still @radswap, return the slot of @index in it;
-+ * otherwise return the slot @radswap holds.
++ * filemap_get_entry(), which also returns the order of a shadow or swap
++ * entry in @order.
 + */
-+static swp_entry_t mincore_shmem_entry(struct address_space *mapping,
-+				       pgoff_t index, void *radswap)
++static void *mincore_get_entry(struct address_space *mapping, pgoff_t index,
++			       int *order)
 +{
-+	swp_entry_t entry = radix_to_swp_entry(radswap);
 +	XA_STATE(xas, &mapping->i_pages, index);
-+	int order = 0;
-+	void *cur;
-+
-+	if (!softleaf_is_swap(entry))
-+		return entry;
++	struct folio *folio;
 +
 +	rcu_read_lock();
-+	do {
-+		cur = xas_load(&xas);
-+		if (cur == radswap)
-+			order = xas_get_order(&xas);
-+	} while (xas_retry(&xas, cur));
++repeat:
++	xas_reset(&xas);
++	folio = xas_load(&xas);
++	if (xas_retry(&xas, folio))
++		goto repeat;
++	if (!folio)
++		goto out;
++
++	if (xa_is_value(folio)) {
++		*order = xas_get_order(&xas);
++		/* The entry can be replaced under us: look at it again */
++		smp_rmb();
++		if (xas_reload(&xas) != folio)
++			goto repeat;
++		goto out;
++	}
++
++	if (!folio_try_get(folio))
++		goto repeat;
++
++	if (unlikely(folio != xas_reload(&xas))) {
++		folio_put(folio);
++		goto repeat;
++	}
++out:
 +	rcu_read_unlock();
 +
-+	if (order)
-+		entry = swp_entry(swp_type(entry), swp_offset(entry) +
-+				  index - round_down(index, 1 << order));
-+	return entry;
++	return folio;
 +}
 +
 +/*
   * Later we can get more picky about what "in core" means precisely.
   * For now, simply check to see if the page is in the page cache,
   * and is up to date; i.e. that no page-in operation would be required
-@@ -109,7 +139,8 @@ static unsigned char mincore_page(struct
+@@ -95,6 +136,8 @@ static unsigned char mincore_page(struct
+ {
+ 	unsigned char present;
+ 	struct folio *folio;
++	swp_entry_t entry;
++	int order = 0;
+ 
+ 	/*
+ 	 * When tmpfs swaps out a page from a file, any process mapping that
+@@ -102,14 +145,18 @@ static unsigned char mincore_page(struct
+ 	 * any other file mapping (ie. marked !present and faulted in with
+ 	 * tmpfs's .fault). So swapped out tmpfs mappings are tested here.
+ 	 */
+-	folio = filemap_get_entry(mapping, index);
++	folio = mincore_get_entry(mapping, index, &order);
+ 	if (!folio)
+ 		return 0;
+ 
  	if (xa_is_value(folio)) {
  		if (!shmem_mapping(mapping))
  			return 0;
 -		return mincore_swap(radix_to_swp_entry(folio), true);
-+		return mincore_swap(mincore_shmem_entry(mapping, index, folio),
-+				    true);
++		/* A large swap entry holds the swap slot of its first page */
++		entry = radix_to_swp_entry(folio);
++		if (order && softleaf_is_swap(entry))
++			entry.val += index - round_down(index, 1UL << order);
++		return mincore_swap(entry, true);
  	}
  	present = folio_test_uptodate(folio);
  	folio_put(folio);
