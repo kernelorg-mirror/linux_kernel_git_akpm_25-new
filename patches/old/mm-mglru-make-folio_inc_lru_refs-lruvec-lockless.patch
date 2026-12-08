@@ -1,6 +1,6 @@
 From: Kairui Song <kasong@tencent.com>
 Subject: mm/mglru: make folio_inc_lru_refs lruvec lockless
-Date: Wed, 02 Dec 2026 04:18:59 +0800
+Date: Fri, 04 Dec 2026 01:02:50 +0800
 
 The lruvec spinlock in folio_inc_lru_refs was only taken to keep
 concurrent aging from corrupting the size counters.  This is no
@@ -32,7 +32,7 @@ implies gen >= 0, and lru_gen_update_size() needs no explicit guard.
 The active/inactive ABI update keeps its gen >= 0 check because an
 off-LRU folio has no lruvec to update.
 
-Link: https://patch.msgid.link/20261202-mglru-fg-v7-19-5965a96d86d0@tencent.com
+Link: https://patch.msgid.link/20261204-mglru-fg-v8-19-64f81c876c15@tencent.com
 Signed-off-by: Kairui Song <kasong@tencent.com>
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
 Tested-by: Andrew Morton <akpm@linux-foundation.org>
@@ -82,12 +82,13 @@ Cc: zhaozhengzhuo <zhaozhengzhuo@uniontech.com>
 Cc: Joanne Koong <joannelkoong@gmail.com>
 Cc: Hui Zhu <hui.zhu@linux.dev>
 Cc: Maxim Muzafarov <maxmuzaf@gmail.com>
+Cc: Aveline Noir <jm5905938@gmail.com>
 Cc: Ridong Chen <ridong.chen@linux.dev>
 
- include/linux/mm_inline.h |   10 ++---
+ include/linux/mm_inline.h |   12 +++---
  include/linux/mmzone.h    |    3 +
- mm/vmscan.c               |   62 ++++++++++++++++++++++--------------
- 3 files changed, 46 insertions(+), 29 deletions(-)
+ mm/vmscan.c               |   63 +++++++++++++++++++++---------------
+ 3 files changed, 46 insertions(+), 32 deletions(-)
 
 --- a/include/linux/mm_inline.h~mm-mglru-make-folio_inc_lru_refs-lruvec-lockless
 +++ a/include/linux/mm_inline.h
@@ -113,15 +114,19 @@ Cc: Ridong Chen <ridong.chen@linux.dev>
  	if (lru_refs_is_active(refs))
  		lru += LRU_ACTIVE;
  	__update_lru_size(lruvec, lru, zone, delta);
-@@ -462,6 +461,7 @@ static inline bool lru_gen_del_folio(str
+@@ -462,9 +461,10 @@ static inline bool lru_gen_del_folio(str
  	unsigned long flags = READ_ONCE(*folio_flags(folio, 0)), new_flags;
  	unsigned int refs;
  	int gen;
 +	int type = folio_is_file_lru(folio);
  	int zone = folio_zonenum(folio);
  	int delta = folio_nr_pages(folio);
- 	enum lru_list lru = folio_is_file_lru(folio) * LRU_INACTIVE_FILE;
-@@ -486,7 +486,7 @@ static inline bool lru_gen_del_folio(str
+-	enum lru_list lru = folio_is_file_lru(folio) * LRU_INACTIVE_FILE;
++	enum lru_list lru = type * LRU_INACTIVE_FILE;
+ 
+ 	if (lru_get_gen_flags(flags) < 0)
+ 		return false;
+@@ -485,7 +485,7 @@ static inline bool lru_gen_del_folio(str
  			new_flags |= BIT(PG_active);
  	} while (!try_cmpxchg(folio_flags(folio, 0), &flags, new_flags));
  
@@ -146,7 +151,7 @@ Cc: Ridong Chen <ridong.chen@linux.dev>
  #define LRU_REFS_WORKINGSET	0x2
 --- a/mm/vmscan.c~mm-mglru-make-folio_inc_lru_refs-lruvec-lockless
 +++ a/mm/vmscan.c
-@@ -876,37 +876,35 @@ void folio_inc_lru_refs(struct folio *fo
+@@ -876,38 +876,35 @@ void folio_inc_lru_refs(struct folio *fo
  	long nr_pages = folio_nr_pages(folio);
  	struct lru_gen_folio *lrugen;
  	struct lruvec *lruvec = NULL;
@@ -173,8 +178,8 @@ Cc: Ridong Chen <ridong.chen@linux.dev>
 -		 * performance concern.
 -		 */
  		if (!lruvec) {
--			lruvec = lruvec_live_lock_irq(folio_lruvec(folio));
-+			lruvec = folio_lruvec_live_get(folio);
+ 			lruvec = folio_lruvec_live_get(folio);
+-			spin_lock_irq(&lruvec->lru_lock);
  			lrugen = &lruvec->lrugen;
  		}
 +		/*
@@ -196,7 +201,7 @@ Cc: Ridong Chen <ridong.chen@linux.dev>
  				gen = max_gen;
  			/* First access only defers eviction of an old generation */
  			else if (lru_gen_is_old(lruvec, file, old_gen))
-@@ -931,18 +929,35 @@ out:
+@@ -932,20 +929,35 @@ out:
  			break;
  	} while (!try_cmpxchg(folio_flags(folio, 0), &old_flags, new_flags));
  
@@ -234,13 +239,15 @@ Cc: Ridong Chen <ridong.chen@linux.dev>
 +		aged = false;
 +		goto retry;
  	}
- 	if (lruvec)
--		lruvec_unlock_irq(lruvec);
-+		folio_lruvec_live_put(lruvec);
+-	if (lruvec) {
+-		spin_unlock_irq(&lruvec->lru_lock);
++	if (lruvec)
+ 		folio_lruvec_live_put(lruvec);
+-	}
  }
  
  /**
-@@ -3592,12 +3607,13 @@ static int __folio_inc_gen(struct lruvec
+@@ -3595,12 +3607,13 @@ static int __folio_inc_gen(struct lruvec
  /* protect pages selected by the tier PID controller */
  static int folio_inc_gen(struct lruvec *lruvec, struct folio *folio, int old_gen)
  {
