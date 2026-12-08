@@ -1,0 +1,111 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: mm-mincore-use-correct-swap-entry-for-large-swapped-out-shmem-folios-fix
+Date: Mon, 07 Dec 2026 16:20:00 -0800
+
+don't take the i_pages lock for each swapped-out page
+
+mincore() of a swapped-out tmpfs file is slower with this patch, and much
+slower when several processes do it to the same file.  x86_64 guest with 8
+CPUs, a 64MB tmpfs file swapped out to zram, each process calls mincore()
+on the whole file, medians of three runs:
+
+                                 without      with
+  huge=never
+    one process, ns/page            43.8      65.6
+    eight processes, pages/s      200.3M      8.1M
+  huge=always
+    one process, ns/page            78.3     130.6
+    eight processes, pages/s      188.9M      8.4M
+
+With huge=never, swapout of other pages of the file went from 386k to 245k
+pages/s while four processes called mincore() on it.
+
+__shmem_softleaf_entry() takes the i_pages lock, with interrupts off, for
+every swapped-out page.  Sashiko asked about this [1].
+
+Read the entry and its order under rcu_read_lock() instead, as
+shmem_confirm_swap() does.  The entry can be replaced between xas_load()
+and xas_get_order().  If an order-0 swap entry is replaced by a large
+folio, xas_get_order() takes the folio's sibling slots for the swap
+entry's and we would return the swap slot of some other page.  So look at
+the entry again after reading its order, and start over if it has changed.
+
+Link: https://lore.kernel.org/sashiko-outbox-255285@kernel.org [1]
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Lorenzo Stoakes <ljs@kernel.org>
+Cc: Rik van Riel <riel@surriel.com>
+Cc: Hang Zhengyang <hang.zhengyang1010@gmail.com>
+Cc: Hugh Dickins <hughd@google.com>
+Cc: Baolin Wang <baolin.wang@linux.alibaba.com>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Suren Baghdasaryan <surenb@google.com>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Pedro Falcato <pfalcato@suse.de>
+Cc: Jann Horn <jannh@google.com>
+Cc: Matthew Wilcox <willy@infradead.org>
+---
+Not compiled and not tested.  The numbers above are without this fix.
+Nothing has been measured with it.  It applies on top of
+mm-mincore-use-correct-swap-entry-for-large-swapped-out-shmem-folios.patch.
+
+Each swapped-out page is still looked up twice: by filemap_get_entry() in
+mincore_page(), then here.
+
+One window is left.  shmem_split_large_entry() splits the entry with
+xas_try_split() and then stores the new swap values, so for a moment the
+new entries all hold the old value.  A lockless lookup at that moment can
+return the slot of another page of the same large entry.  Only the i_pages
+lock closes this.
+
+FOR THE TESTING CHAT
+
+Kernels: A is the queue without the two mincore patches, B is the queue as
+it is, C is B plus this patch.  Configs and guest as for the runs of
+7 December.
+
+1. mincore_selftest on C: check_tmpfs_huge_swapped passes, no skip.
+
+2. The performance runs of 7 December on A, B and C.  C should be close
+   to A.
+
+3. The race run (mincore() against pageout, swapin, hole punch and
+   truncate) on C with CONFIG_KASAN=y and CONFIG_PROVE_LOCKING=y.  No
+   "Bad swap offset entry" in dmesg, all pages resident at the end.
+
+Control: B.
+
+ mm/shmem.c |   15 +++++++++++----
+ 1 file changed, 11 insertions(+), 4 deletions(-)
+
+--- a/mm/shmem.c~mm-mincore-use-correct-swap-entry-for-large-swapped-out-shmem-folios-fix
++++ a/mm/shmem.c
+@@ -1246,15 +1246,22 @@ static softleaf_t __shmem_softleaf_entry
+ 	XA_STATE(xas, &mapping->i_pages, index);
+ 	void *entry;
+ 
++	rcu_read_lock();
++repeat:
+ 	*order = 0;
+-
+-	xas_lock_irq(&xas);
++	xas_reset(&xas);
+ 	entry = xas_load(&xas);
++	if (xas_retry(&xas, entry))
++		goto repeat;
+ 	if (xa_is_value(entry)) {
+-		softleaf = radix_to_swp_entry(entry);
+ 		*order = xas_get_order(&xas);
++		/* The entry can be replaced under us: look at it again */
++		smp_rmb();
++		if (xas_reload(&xas) != entry)
++			goto repeat;
++		softleaf = radix_to_swp_entry(entry);
+ 	}
+-	xas_unlock_irq(&xas);
++	rcu_read_unlock();
+ 
+ 	return softleaf;
+ }
+_
