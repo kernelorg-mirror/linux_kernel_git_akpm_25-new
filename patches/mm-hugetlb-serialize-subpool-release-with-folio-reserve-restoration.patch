@@ -35,8 +35,8 @@ Cc: Oscar Salvador <osalvador@suse.de>
 Cc: David Hildenbrand <david@kernel.org>
 Cc: Mike Rapoport <rppt@kernel.org>
 
- mm/hugetlb.c |  158 +++++++++++++++++++++++++++++++++----------------
- 1 file changed, 107 insertions(+), 51 deletions(-)
+ mm/hugetlb.c |  105 +++++++++++++++++++++++++++++++++++--------------
+ 1 file changed, 77 insertions(+), 28 deletions(-)
 
 --- a/mm/hugetlb.c~mm-hugetlb-serialize-subpool-release-with-folio-reserve-restoration
 +++ a/mm/hugetlb.c
@@ -70,10 +70,10 @@ Cc: Mike Rapoport <rppt@kernel.org>
  {
  	long ret = delta;
 -	unsigned long flags;
- 
+-
 -	if (!spool)
 -		return delta;
--
+ 
 -	spin_lock_irqsave(&spool->lock, flags);
 +	lockdep_assert_held(&spool->lock);
  
@@ -172,75 +172,7 @@ Cc: Mike Rapoport <rppt@kernel.org>
  	folio_clear_hugetlb_migratable(folio);
  	hugetlb_cgroup_uncharge_folio(hstate_index(h),
  				     pages_per_huge_page(h), folio);
-@@ -1816,37 +1858,44 @@ void free_huge_folio(struct folio *folio
- 	if (folio_test_hugetlb_temporary(folio)) {
- 		remove_hugetlb_folio(h, folio, false);
- 		folio_clear_hugetlb_temporary(folio);
--		spin_unlock_irqrestore(&hugetlb_lock, flags);
--		update_and_free_hugetlb_folio(h, folio, true);
--		return;
-+		list_add(&folio->lru, &page_list);
- 	} else if (h->surplus_huge_pages_node[nid] &&
- 		   h->free_huge_pages >= h->resv_huge_pages) {
- 		/* Free this surplus folio that is not required globally. */
- 		remove_hugetlb_folio(h, folio, true);
--		spin_unlock_irqrestore(&hugetlb_lock, flags);
--		update_and_free_hugetlb_folio(h, folio, true);
--		return;
--	}
-+		list_add(&folio->lru, &page_list);
-+	} else {
-+		mod_node_page_state(folio_pgdat(folio), NR_HUGETLB,
-+				    -(long)pages_per_huge_page(h));
-+		arch_clear_hugetlb_flags(folio);
-+		enqueue_hugetlb_folio(h, folio);
- 
--	mod_node_page_state(folio_pgdat(folio), NR_HUGETLB,
--			    -(long)pages_per_huge_page(h));
--	arch_clear_hugetlb_flags(folio);
--	enqueue_hugetlb_folio(h, folio);
-+		/*
-+		 * This is not a surplus folio on this node, but we might have
-+		 * surplus folios on other nodes that are no longer required,
-+		 * as reservations are global and surplus folios are per node.
-+		 * So free another folio instead.
-+		 */
-+		if (h->surplus_huge_pages &&
-+		    h->free_huge_pages > h->resv_huge_pages)
-+			surplus_folio = remove_pool_hugetlb_folio(h,
-+						&node_states[N_MEMORY],
-+						/* acct_surplus= */ true);
-+		if (surplus_folio)
-+			list_add(&surplus_folio->lru, &page_list);
-+	}
- 
--	/*
--	 * This is not a surplus folio on this node, but we might have surplus
--	 * folios on other nodes that are no longer required, as reservations
--	 * are global and surplus folios are per node. So free another folio
--	 * instead.
--	 */
--	if (h->surplus_huge_pages &&
--	    h->free_huge_pages > h->resv_huge_pages)
--		surplus_folio = remove_pool_hugetlb_folio(h, &node_states[N_MEMORY],
--							  /* acct_surplus= */ true);
-+	if (free_subpool)
-+		collect_unused_surplus_pages(h, spool->min_hpages, &page_list);
- 	spin_unlock_irqrestore(&hugetlb_lock, flags);
-+
- 	/* We might be in atomic context, but freeing might need vmemmap pages. */
--	if (surplus_folio)
--		update_and_free_hugetlb_folio(h, surplus_folio, true);
-+	list_for_each_entry_safe(free_folio, tmp, &page_list, lru) {
-+		list_del(&free_folio->lru);
-+		update_and_free_hugetlb_folio(h, free_folio, true);
-+	}
-+	if (free_subpool)
-+		kfree(spool);
- }
- 
- /*
-@@ -2529,26 +2578,18 @@ free:
+@@ -2534,26 +2576,18 @@ free:
  	return ret;
  }
  
@@ -271,7 +203,7 @@ Cc: Mike Rapoport <rppt@kernel.org>
  
  	/*
  	 * Part (or even all) of the reservation could have been backed
-@@ -2570,12 +2611,27 @@ static void return_unused_surplus_pages(
+@@ -2575,12 +2609,27 @@ static void return_unused_surplus_pages(
  
  		folio = remove_pool_hugetlb_folio(h, &node_states[N_MEMORY], 1);
  		if (!folio)
