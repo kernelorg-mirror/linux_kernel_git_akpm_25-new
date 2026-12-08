@@ -4,24 +4,22 @@ Date: Mon, 07 Dec 2026 16:20:00 -0800
 
 don't take the i_pages lock for each swapped-out page
 
-mincore() of a swapped-out tmpfs file is slower with this patch, and much
-slower when several processes do it to the same file.  x86_64 guest with 8
-CPUs, a 64MB tmpfs file swapped out to zram, each process calls mincore()
-on the whole file, medians of three runs:
-
-                                 without      with
-  huge=never
-    one process, ns/page            43.8      65.6
-    eight processes, pages/s      200.3M      8.1M
-  huge=always
-    one process, ns/page            78.3     130.6
-    eight processes, pages/s      188.9M      8.4M
-
-With huge=never, swapout of other pages of the file went from 386k to 245k
-pages/s while four processes called mincore() on it.
-
+mincore() of a swapped-out tmpfs file is slower with this patch, and about
+100 times slower when many processes do it to the same file.
 __shmem_softleaf_entry() takes the i_pages lock, with interrupts off, for
 every swapped-out page.  Sashiko asked about this [1].
+
+x86_64 KVM guest with 64 CPUs, a 128MB tmpfs file swapped out to zram,
+each process calls mincore() on the whole file through its own mapping.
+Medians of six runs, without this patch, with it, and with this fix:
+
+                                 without      with     fixed
+  huge=never
+    one process, ns/page            33.8      50.8      44.4
+    64 processes, pages/s           765M      7.3M      594M
+  huge=always
+    one process, ns/page            35.1      50.9      47.7
+    64 processes, pages/s           739M      7.1M      606M
 
 Read the entry and its order under rcu_read_lock() instead, as
 shmem_confirm_swap() does.  The entry can be replaced between xas_load()
@@ -29,6 +27,17 @@ and xas_get_order().  If an order-0 swap entry is replaced by a large
 folio, xas_get_order() takes the folio's sibling slots for the swap
 entry's and we would return the swap slot of some other page.  So look at
 the entry again after reading its order, and start over if it has changed.
+
+One window is left.  shmem_split_large_entry() splits the entry with
+xas_try_split() and then stores the new swap values, so for a moment the
+new entries all hold the old value.  A lockless lookup at that moment can
+return the slot of another page of the same large entry, and mincore()
+then reports that page's state.  Only the i_pages lock, or a sequence
+count around the split, would close this.
+
+One process is still slower than without this patch because each
+swapped-out page is looked up twice: by filemap_get_entry() in
+mincore_page(), then here.
 
 Link: https://lore.kernel.org/sashiko-outbox-255285@kernel.org [1]
 Cc: Lorenzo Stoakes <ljs@kernel.org>
@@ -45,32 +54,18 @@ Cc: Pedro Falcato <pfalcato@suse.de>
 Cc: Jann Horn <jannh@google.com>
 Cc: Matthew Wilcox <willy@infradead.org>
 ---
-Not compiled and not tested.  The numbers above are without this fix.
-Nothing has been measured with it.  It applies on top of
+The code is unchanged from the first version.  Only the changelog is new.
+It applies on top of
 mm-mincore-use-correct-swap-entry-for-large-swapped-out-shmem-folios.patch.
 
-Each swapped-out page is still looked up twice: by filemap_get_entry() in
-mincore_page(), then here.
-
-One window is left.  shmem_split_large_entry() splits the entry with
-xas_try_split() and then stores the new swap values, so for a moment the
-new entries all hold the old value.  A lockless lookup at that moment can
-return the slot of another page of the same large entry.  Only the i_pages
-lock closes this.
+Not compiled or run by me.  The numbers are the testing chat's, case
+kt-mincore-fix64-20261208-01.  That run also passed mincore_selftest (6 of
+6) and, with a 500 microsecond pause added after xas_try_split(), saw the
+lookup return another page's slot 41,963 times in 80 trials.  It has no
+count without the pause and did not show a wrong mincore() result.
 
 FOR THE TESTING CHAT
 
-Kernels: A is the queue without the two mincore patches, B is the queue as
-it is, C is B plus this patch.  Configs and guest as for the runs of
-7 December.
+Nothing new to test.  The code is the code of the case above.
 
-1. mincore_selftest on C: check_tmpfs_huge_swapped passes, no skip.
-
-2. The performance runs of 7 December on A, B and C.  C should be close
-   to A.
-
-3. The race run (mincore() against pageout, swapin, hole punch and
-   truncate) on C with CONFIG_KASAN=y and CONFIG_PROVE_LOCKING=y.  No
-   "Bad swap offset entry" in dmesg, all pages resident at the end.
-
-Control: B.
+Control: the queue without this patch.

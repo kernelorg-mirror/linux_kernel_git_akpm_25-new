@@ -1,0 +1,218 @@
+From: "Harry Yoo (Meta)" <harry@kernel.org>
+Subject: mm: memcg: always move nr_pages on reparenting for all zones
+Date: Mon, 07 Dec 2026 21:07:25 +0000
+
+When a memcg is dying, commit de4660898b7a ("mm: mglru: fix stale batch
+updates after memcg reparenting") made the MGLRU page table walker apply
+its deltas to the first non-dying memcg to make sure they are not lost on
+a child memcg whose memory might have been reparented already.
+
+This implies that the parent of a dying memcg may have inconsistent
+lrugen->nr_pages[] until the child is reparented. The deltas are applied
+to the parent first, and then the child's folios and nr_pages[] are
+moved to the parent at memcg offlining, so the stats become consistent
+again.
+
+However, if either 1) MGLRU is turned off or 2) all memory of a zone is
+offlined while the child memcg waits for offlining with its deltas
+already applied to the parent, nr_pages[] stay inconsistent and will
+never recover. This also leads to inconsistent Active/Inactive LRU stats.
+
+This shows up as a warning in lru_gen_exit_memcg() when freeing the
+child (it triggers even when MGLRU is off) due to a non-zero value
+in lrugen->nr_pages[]:
+
+  WARNING: mm/vmscan.c:6223 at lru_gen_exit_memcg+0x2e3/0x3c0, CPU#2: kworker/2:0/32
+  Workqueue: cgroup_free css_free_rwork_fn
+  RIP: 0010:lru_gen_exit_memcg+0x2e3/0x3c0
+  Call Trace:
+   <TASK>
+   mem_cgroup_css_free+0xc0/0x190
+   css_free_rwork_fn+0x121/0xfa0
+   process_one_work+0x98b/0x18b0
+   worker_thread+0x4e6/0xdb0
+   kthread+0x314/0x3f0
+   ret_from_fork+0x5dc/0x770
+
+Split __lru_gen_reparent_memcg() into __lru_gen_reparent_folios() and
+__lru_gen_reparent_size(), and add lru_gen_reparent_size() to move only
+the sizes. Move nr_pages[] during reparenting even when MGLRU is turned
+off at runtime.
+
+As pointed out by Sashiko [1], walk all zones (not just managed ones)
+during reparenting. This means __lru_gen_reparent_folios() will now go
+through all zones, but the reparenting path should not be frequent
+enough for that to matter in practice.
+
+Link: https://patch.msgid.link/20261207-mglru-reparent-fix-v2-1-a8bf706f8b62@kernel.org
+Link: https://lore.kernel.org/linux-mm/sashiko-outbox-253315@kernel.org [1]
+Fixes: de4660898b7a ("mm: mglru: fix stale batch updates after memcg reparenting")
+Signed-off-by: Harry Yoo (Meta) <harry@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reviewed-by: Chris Down <chris@chrisdown.name>
+Tested-by: Chris Down <chris@chrisdown.name>
+Acked-by: Kairui Song <kasong@tencent.com>
+Reviewed-by: Qi Zheng <qi.zheng@linux.dev>
+Cc: Barry Song <baohua@kernel.org>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Axel Rasmussen <axelrasmussen@google.com>
+Cc: Yuanchu Xie <yuanchu@google.com>
+Cc: Wei Xu <weixugc@google.com>
+Cc: Baoquan He <baoquan.he@linux.dev>
+Cc: Baolin Wang <baolin.wang@linux.alibaba.com>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Michal Hocko <mhocko@suse.com>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Roman Gushchin <roman.gushchin@linux.dev>
+Cc: Muchun Song <muchun.song@linux.dev>
+Cc: <stable@vger.kernel.org>
+
+ include/linux/mmzone.h |    6 +++
+ mm/memcontrol.c        |    1 
+ mm/vmscan.c            |   74 ++++++++++++++++++++++++++++-----------
+ 3 files changed, 61 insertions(+), 20 deletions(-)
+
+--- a/include/linux/mmzone.h~mm-memcg-always-move-nr_pages-on-reparenting-for-all-zones
++++ a/include/linux/mmzone.h
+@@ -680,6 +680,7 @@ void lru_gen_release_memcg(struct mem_cg
+ void max_lru_gen_memcg(struct mem_cgroup *memcg, int nid);
+ bool recheck_lru_gen_max_memcg(struct mem_cgroup *memcg, int nid);
+ void lru_gen_reparent_memcg(struct mem_cgroup *memcg, struct mem_cgroup *parent, int nid);
++void lru_gen_reparent_size(struct mem_cgroup *memcg, struct mem_cgroup *parent, int nid);
+ 
+ #else /* !CONFIG_LRU_GEN */
+ 
+@@ -731,6 +732,11 @@ void lru_gen_reparent_memcg(struct mem_c
+ {
+ }
+ 
++static inline
++void lru_gen_reparent_size(struct mem_cgroup *memcg, struct mem_cgroup *parent, int nid)
++{
++}
++
+ #endif /* CONFIG_LRU_GEN */
+ 
+ struct lru_cost {
+--- a/mm/memcontrol.c~mm-memcg-always-move-nr_pages-on-reparenting-for-all-zones
++++ a/mm/memcontrol.c
+@@ -313,6 +313,7 @@ retry:
+ 			lru_gen_reparent_memcg(memcg, parent, nid);
+ 		} else {
+ 			lru_reparent_memcg(memcg, parent, nid);
++			lru_gen_reparent_size(memcg, parent, nid);
+ 		}
+ 
+ 		objcg = __memcg_reparent_objcgs(memcg, parent, nid);
+--- a/mm/vmscan.c~mm-memcg-always-move-nr_pages-on-reparenting-for-all-zones
++++ a/mm/vmscan.c
+@@ -4725,6 +4725,37 @@ void max_lru_gen_memcg(struct mem_cgroup
+ 	}
+ }
+ 
++static void __lru_gen_reparent_size(struct lruvec *child_lruvec, struct lruvec *parent_lruvec,
++				    int zone, int type)
++{
++	struct lru_gen_folio *child_lrugen, *parent_lrugen;
++	enum lru_list lru = type * LRU_INACTIVE_FILE;
++	int gen;
++
++	child_lrugen = &child_lruvec->lrugen;
++	parent_lrugen = &parent_lruvec->lrugen;
++
++	for (gen = 0; gen < MAX_NR_GENS; gen++) {
++		long nr_pages = child_lrugen->nr_pages[gen][type][zone];
++		int child_lru_active, parent_lru_active;
++
++		if (!nr_pages)
++			continue;
++
++		child_lru_active = lru_gen_is_active(child_lruvec, gen) ? LRU_ACTIVE : 0;
++		parent_lru_active = lru_gen_is_active(parent_lruvec, gen) ? LRU_ACTIVE : 0;
++
++		WRITE_ONCE(child_lrugen->nr_pages[gen][type][zone], 0);
++		WRITE_ONCE(parent_lrugen->nr_pages[gen][type][zone],
++			   parent_lrugen->nr_pages[gen][type][zone] + nr_pages);
++
++		if (lru_gen_is_active(child_lruvec, gen) != lru_gen_is_active(parent_lruvec, gen)) {
++			__update_lru_size(child_lruvec, lru + child_lru_active, zone, -nr_pages);
++			__update_lru_size(parent_lruvec, lru + parent_lru_active, zone, nr_pages);
++		}
++	}
++}
++
+ /*
+  * Compared to traditional LRU, MGLRU faces the following challenges:
+  *
+@@ -4760,34 +4791,33 @@ void max_lru_gen_memcg(struct mem_cgroup
+  * were skipped, the folio would stay behind on a memcg that is about to be
+  * freed. The parent has MAX_NR_GENS gens here, so every index is valid in it.
+  */
+-static void __lru_gen_reparent_memcg(struct lruvec *child_lruvec, struct lruvec *parent_lruvec,
+-				     int zone, int type)
++static void __lru_gen_reparent_folios(struct lruvec *child_lruvec, struct lruvec *parent_lruvec,
++				      int zone, int type)
+ {
+ 	struct lru_gen_folio *child_lrugen, *parent_lrugen;
+-	enum lru_list lru = type * LRU_INACTIVE_FILE;
+ 	int gen;
+ 
+ 	child_lrugen = &child_lruvec->lrugen;
+ 	parent_lrugen = &parent_lruvec->lrugen;
+ 
+-	for (gen = 0; gen < MAX_NR_GENS; gen++) {
+-		long nr_pages = child_lrugen->nr_pages[gen][type][zone];
+-		int child_lru_active = lru_gen_is_active(child_lruvec, gen) ? LRU_ACTIVE : 0;
+-		int parent_lru_active = lru_gen_is_active(parent_lruvec, gen) ? LRU_ACTIVE : 0;
+-
+-		/* Assuming that child pages are colder than parent pages */
++	/* Assuming that child pages are colder than parent pages */
++	for (gen = 0; gen < MAX_NR_GENS; gen++)
+ 		list_splice_tail_init(&child_lrugen->folios[gen][type][zone],
+ 				      &parent_lrugen->folios[gen][type][zone]);
++}
+ 
+-		WRITE_ONCE(child_lrugen->nr_pages[gen][type][zone], 0);
+-		WRITE_ONCE(parent_lrugen->nr_pages[gen][type][zone],
+-			   parent_lrugen->nr_pages[gen][type][zone] + nr_pages);
++void lru_gen_reparent_size(struct mem_cgroup *memcg, struct mem_cgroup *parent, int nid)
++{
++	struct lruvec *child_lruvec, *parent_lruvec;
++	int type, zid;
+ 
+-		if (lru_gen_is_active(child_lruvec, gen) != lru_gen_is_active(parent_lruvec, gen)) {
+-			__update_lru_size(child_lruvec, lru + child_lru_active, zone, -nr_pages);
+-			__update_lru_size(parent_lruvec, lru + parent_lru_active, zone, nr_pages);
+-		}
+-	}
++	child_lruvec = mem_cgroup_lruvec(memcg, NODE_DATA(nid));
++	parent_lruvec = mem_cgroup_lruvec(parent, NODE_DATA(nid));
++
++	/* Walk all zones as offlined zones may still have nonzero nr_pages[] */
++	for (zid = 0; zid < MAX_NR_ZONES; zid++)
++		for (type = 0; type < ANON_AND_FILE; type++)
++			__lru_gen_reparent_size(child_lruvec, parent_lruvec, zid, type);
+ }
+ 
+ void lru_gen_reparent_memcg(struct mem_cgroup *memcg, struct mem_cgroup *parent, int nid)
+@@ -4800,9 +4830,13 @@ void lru_gen_reparent_memcg(struct mem_c
+ 	child_lruvec = get_lruvec(memcg, nid);
+ 	parent_lruvec = get_lruvec(parent, nid);
+ 
+-	for_each_managed_zone_pgdat(zone, NODE_DATA(nid), zid, MAX_NR_ZONES - 1)
+-		for (type = 0; type < ANON_AND_FILE; type++)
+-			__lru_gen_reparent_memcg(child_lruvec, parent_lruvec, zid, type);
++	/* Walk all zones as offlined zones may still have nonzero nr_pages[] */
++	for (zid = 0; zid < MAX_NR_ZONES; zid++) {
++		for (type = 0; type < ANON_AND_FILE; type++) {
++			__lru_gen_reparent_folios(child_lruvec, parent_lruvec, zid, type);
++			__lru_gen_reparent_size(child_lruvec, parent_lruvec, zid, type);
++		}
++	}
+ 
+ 	for_each_lru(lru) {
+ 		for_each_managed_zone_pgdat(zone, NODE_DATA(nid), zid, MAX_NR_ZONES - 1) {
+_
