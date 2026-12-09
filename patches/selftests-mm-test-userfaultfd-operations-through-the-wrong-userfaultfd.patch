@@ -1,0 +1,179 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: selftests/mm: test userfaultfd operations through the wrong userfaultfd
+Date: Tue, 8 Dec 2026 16:29:44 -0800
+
+A range which is registered with one userfaultfd must not be operated on
+through another userfaultfd of the same mm.  A fault on the range waits on
+the userfaultfd the range is registered with, and an operation through
+another one does not wake it.
+
+Add three cases to uffd-unit-tests.  Each registers the first page of
+area_dst with the test's userfaultfd, opens a second userfaultfd and
+issues one ioctl on that page through it: UFFDIO_COPY, UFFDIO_WRITEPROTECT
+or UFFDIO_RWPROTECT.  The ioctl must fail with ENOENT.  The same ioctl
+must then succeed through the userfaultfd the page is registered with.
+
+These three ioctls reach the three places where the kernel looks up the
+destination VMA.  None of them depends on the type of memory, so the cases
+run on anonymous memory only.
+
+All three cases fail until "mm/userfaultfd: validate context for range
+operations" is applied.
+
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Peter Xu <peterx@redhat.com>
+Cc: Shawn Shao <shawnq1@163.com>
+Cc: Kiryl Shutsemau <kas@kernel.org>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Shuah Khan <shuah@kernel.org>
+---
+Run in QEMU (TCG, x86_64, 4 CPUs) on your series at 25-new f7a4eadc.
+Without the kernel patch: 108 pass, 3 fail (these three), 14 skipped.
+With it: 111 pass, 0 fail, 14 skipped.  The skips are the cases which
+need swap or CONFIG_GUP_TEST.
+
+FOR THE TESTING CHAT
+
+Run tools/testing/selftests/mm/uffd-unit-tests on a kernel without and
+with "mm/userfaultfd: validate context for range operations".
+
+- Without it, wrong-uffd-copy, wrong-uffd-wp and wrong-uffd-rwp fail
+  with "the wrong userfaultfd returned 0, expected -2".  With it they
+  pass.  No other case should change.
+- Not run here: real hardware, arm64, uffd-stress, and the hugetlb
+  UFFDIO_COPY retry path (the second uffd_mfill_lock() call in
+  mfill_atomic_hugetlb()).
+
+ tools/testing/selftests/mm/uffd-unit-tests.c |  112 +++++++++++++++++
+ 1 file changed, 112 insertions(+)
+
+--- a/tools/testing/selftests/mm/uffd-unit-tests.c~selftests-mm-test-userfaultfd-operations-through-the-wrong-userfaultfd
++++ a/tools/testing/selftests/mm/uffd-unit-tests.c
+@@ -2649,6 +2649,100 @@ static void uffd_register_ioctls_test(uf
+ 	uffd_test_pass();
+ }
+ 
++/* Do one operation on the first page of area_dst through @uffd */
++static int wrong_uffd_ioctl(uffd_global_test_opts_t *gopts, int uffd, int op)
++{
++	struct uffdio_range range = {
++		.start = (unsigned long)gopts->area_dst,
++		.len = gopts->page_size,
++	};
++	struct uffdio_copy copy = {
++		.dst = range.start,
++		.src = (unsigned long)gopts->area_src,
++		.len = range.len,
++	};
++	struct uffdio_writeprotect wp = {
++		.range = range,
++		.mode = UFFDIO_WRITEPROTECT_MODE_WP,
++	};
++	struct uffdio_rwprotect rwp = {
++		.range = range,
++		.mode = UFFDIO_RWPROTECT_MODE_RWP,
++	};
++	int ret;
++
++	if (op == _UFFDIO_COPY)
++		ret = ioctl(uffd, UFFDIO_COPY, &copy);
++	else if (op == _UFFDIO_WRITEPROTECT)
++		ret = ioctl(uffd, UFFDIO_WRITEPROTECT, &wp);
++	else
++		ret = ioctl(uffd, UFFDIO_RWPROTECT, &rwp);
++
++	return ret ? -errno : 0;
++}
++
++/*
++ * A range can only be operated on through the userfaultfd it is registered
++ * with.  Another userfaultfd of the same mm gets ENOENT.
++ */
++static void uffd_wrong_uffd_test_common(uffd_global_test_opts_t *gopts, int op)
++{
++	struct uffdio_api api = { .api = UFFD_API };
++	struct uffdio_register reg = {
++		.range = {
++			.start = (unsigned long)gopts->area_dst,
++			.len = gopts->page_size,
++		},
++		.mode = UFFDIO_REGISTER_MODE_MISSING,
++	};
++	int other, ret;
++
++	if (op != _UFFDIO_COPY) {
++		reg.mode = op == _UFFDIO_WRITEPROTECT ?
++			UFFDIO_REGISTER_MODE_WP : UFFDIO_REGISTER_MODE_RWP;
++		memset(gopts->area_dst, 1, gopts->page_size);
++	}
++	if (ioctl(gopts->uffd, UFFDIO_REGISTER, &reg))
++		err("register failed");
++
++	other = uffd_open(UFFD_FLAGS);
++	if (other < 0 || ioctl(other, UFFDIO_API, &api))
++		err("cannot open a second userfaultfd");
++	ret = wrong_uffd_ioctl(gopts, other, op);
++	close(other);
++	if (ret != -ENOENT) {
++		uffd_test_fail("the wrong userfaultfd returned %d, expected %d",
++			       ret, -ENOENT);
++		return;
++	}
++
++	ret = wrong_uffd_ioctl(gopts, gopts->uffd, op);
++	if (ret) {
++		uffd_test_fail("the right userfaultfd returned %d", ret);
++		return;
++	}
++
++	uffd_test_pass();
++}
++
++static void uffd_wrong_uffd_copy_test(uffd_global_test_opts_t *gopts,
++				      uffd_test_args_t *args)
++{
++	uffd_wrong_uffd_test_common(gopts, _UFFDIO_COPY);
++}
++
++static void uffd_wrong_uffd_wp_test(uffd_global_test_opts_t *gopts,
++				    uffd_test_args_t *args)
++{
++	uffd_wrong_uffd_test_common(gopts, _UFFDIO_WRITEPROTECT);
++}
++
++static void uffd_wrong_uffd_rwp_test(uffd_global_test_opts_t *gopts,
++				     uffd_test_args_t *args)
++{
++	uffd_wrong_uffd_test_common(gopts, _UFFDIO_RWPROTECT);
++}
++
+ uffd_test_case_t uffd_tests[] = {
+ 	{
+ 		/* Test returned uffdio_register.ioctls. */
+@@ -2927,6 +3021,24 @@ uffd_test_case_t uffd_tests[] = {
+ 		UFFD_FEATURE_MOVE | UFFD_FEATURE_POISON |
+ 		UFFD_FEATURE_MINOR_SHMEM,
+ 	},
++	{
++		.name = "wrong-uffd-copy",
++		.uffd_fn = uffd_wrong_uffd_copy_test,
++		.mem_targets = MEM_ANON,
++		.uffd_feature_required = 0,
++	},
++	{
++		.name = "wrong-uffd-wp",
++		.uffd_fn = uffd_wrong_uffd_wp_test,
++		.mem_targets = MEM_ANON,
++		.uffd_feature_required = UFFD_FEATURE_PAGEFAULT_FLAG_WP,
++	},
++	{
++		.name = "wrong-uffd-rwp",
++		.uffd_fn = uffd_wrong_uffd_rwp_test,
++		.mem_targets = MEM_ANON,
++		.uffd_feature_required = UFFD_FEATURE_RWP,
++	},
+ };
+ 
+ static void usage(const char *prog)
+_
