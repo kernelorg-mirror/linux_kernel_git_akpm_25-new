@@ -1,0 +1,170 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: lib-tests-add-kunit-test-for-nested-objpool-pushes-fix
+Date: Tue, 08 Dec 2026 17:21:03 -0800
+
+use kthread_complete_and_exit(), free the pool in a cleanup action
+
+Sashiko found three problems in this test [1]:
+
+- An assertion which fails after objpool_init() skips objpool_fini().  If
+  it is the one after the popper's kthread_create(), the pusher thread is
+  left behind as well.
+
+- The threads say that they are done and then return, so the module can
+  be unloaded while a thread is still running its code.
+
+- The popper sets its done flag with WRITE_ONCE(), so the counters can be
+  read before the popper's last updates to them are visible.
+
+Drop the objects and the pool in a KUnit cleanup action, which also runs
+when an assertion fails.  Stop the pusher thread if the popper cannot be
+created.  Make popper_done a completion, and leave both threads with
+kthread_complete_and_exit() so that they run no module code after they
+have said that they are done.
+
+Link: https://lore.kernel.org/20260928085435.6D9E61F00893@smtp.kernel.org [1]
+Cc: Shashank Mohan Jain <jain.sm@gmail.com>
+Cc: Masami Hiramatsu <mhiramat@kernel.org>
+Cc: Matt Wu <wuqiang.matt@bytedance.com>
+---
+Not compiled and not run.  checkpatch.pl --strict on the resulting
+lib/tests/objpool_kunit.c is clean.  The series applies to mm-new
+fb7215802 with and without "objpool: fix missing acquire when reading
+slot->last".
+
+Sashiko also said that a KUnit timeout during wait_for_completion() frees
+ctx under the threads.  I left that alone.  kunit_try_catch_run() stops a
+timed-out test thread with kthread_stop(), which waits until op_run() has
+returned.  And both threads always finish: the pusher stops by the clock
+and lets a spinning popper out with its reserve pushes.
+
+The test still runs for ten seconds.  This does not change that.
+
+FOR THE TESTING CHAT
+
+Kernels: mm-new plus this series, x86_64 under KVM with at least 2 CPUs,
+CONFIG_KUNIT=y, CONFIG_OBJPOOL_KUNIT_TEST=m, KASAN and lockdep on.
+Control: the same without
+objpool-keep-objpool_push-correct-when-a-push-from-nmi-nests-in-it.patch.
+
+- Build lib/tests/objpool_kunit.o with W=1.  Flag any warning.
+- With the series: modprobe objpool_kunit, both cases pass.  rmmod it
+  straight away.  Do that three times.  Flag any KASAN report, lockdep
+  report, hung task or a thread named objpool_kunit_* left behind.
+- Control: both cases must fail (hidden entries, double handouts or
+  lost objects in the log line), the run must still end after about ten
+  seconds and rmmod must work.  Flag a hang.
+
+ lib/tests/objpool_kunit.c |   31 ++++++++++++++++++++-----------
+ 1 file changed, 20 insertions(+), 11 deletions(-)
+
+--- a/lib/tests/objpool_kunit.c~lib-tests-add-kunit-test-for-nested-objpool-pushes-fix
++++ a/lib/tests/objpool_kunit.c
+@@ -49,7 +49,6 @@ struct op_ctx {
+ 	int cpu;
+ 	bool remote_pop;
+ 	bool stop;
+-	bool popper_done;
+ 
+ 	bool in_push;		/* the task is inside __objpool_try_add_slot() */
+ 
+@@ -57,7 +56,7 @@ struct op_ctx {
+ 	unsigned long nested;	/* timer pushes that interrupted a task push */
+ 	unsigned long hidden;	/* last != tail after the task's push returned */
+ 	unsigned long doubles;	/* pop returned an object that is not in the pool */
+-	struct completion done;
++	struct completion done, popper_done;
+ };
+ 
+ static struct op_obj *op_take(struct op_ctx *ctx, int stock)
+@@ -169,7 +168,7 @@ static int op_task_fn(void *data)
+ 	 * A remote pop may be spinning because 'last' went backwards; any
+ 	 * later push to the slot releases it.  Use the reserve for that.
+ 	 */
+-	while (ctx->remote_pop && !READ_ONCE(ctx->popper_done)) {
++	while (ctx->remote_pop && !completion_done(&ctx->popper_done)) {
+ 		/* keep one reserve object for the teardown */
+ 		if (ctx->nreserve > 1) {
+ 			obj = ctx->reserve[--ctx->nreserve];
+@@ -181,8 +180,7 @@ static int op_task_fn(void *data)
+ 		schedule_timeout_uninterruptible(1);
+ 	}
+ 
+-	complete(&ctx->done);
+-	return 0;
++	kthread_complete_and_exit(&ctx->done, 0);
+ }
+ 
+ static int op_popper_fn(void *data)
+@@ -196,8 +194,7 @@ static int op_popper_fn(void *data)
+ 			op_popped(ctx, obj);
+ 		cond_resched();
+ 	}
+-	WRITE_ONCE(ctx->popper_done, true);
+-	return 0;
++	kthread_complete_and_exit(&ctx->popper_done, 0);
+ }
+ 
+ static int op_objinit(void *obj, void *context)
+@@ -206,6 +203,17 @@ static int op_objinit(void *obj, void *context)
+ 	return 0;
+ }
+ 
++/* Runs when the case ends, also when an assertion aborted it. */
++static void op_fini(void *data)
++{
++	struct op_ctx *ctx = data;
++	int i;
++
++	for (i = 0; i < OP_NR_OBJS; i++)
++		objpool_drop(ctx->objs[i], &ctx->pool);
++	objpool_fini(&ctx->pool);
++}
++
+ static void op_run(struct kunit *test, bool remote_pop)
+ {
+ 	struct task_struct *task, *popper = NULL;
+@@ -223,12 +231,14 @@ static void op_run(struct kunit *test, bool remote_pop)
+ 	ctx->remote_pop = remote_pop;
+ 	raw_spin_lock_init(&ctx->lock);
+ 	init_completion(&ctx->done);
++	init_completion(&ctx->popper_done);
+ 	hrtimer_setup(&ctx->timer, op_timer_fn, CLOCK_MONOTONIC,
+ 		      HRTIMER_MODE_REL_PINNED_HARD);
+ 
+ 	KUNIT_ASSERT_EQ(test, 0, objpool_init(&ctx->pool, OP_NR_OBJS,
+ 					      sizeof(struct op_obj), GFP_KERNEL,
+ 					      NULL, op_objinit, NULL));
++	KUNIT_ASSERT_EQ(test, 0, kunit_add_action_or_reset(test, op_fini, ctx));
+ 
+ 	/* take every object out of the pool; hand them to the stocks */
+ 	while (n < OP_NR_OBJS && (obj = objpool_pop(&ctx->pool)))
+@@ -256,6 +266,8 @@ static void op_run(struct kunit *test, bool remote_pop)
+ 	kthread_bind(task, cpu);
+ 	if (remote_pop) {
+ 		popper = kthread_create(op_popper_fn, ctx, "objpool_kunit_pop");
++		if (IS_ERR(popper))
++			kthread_stop(task);
+ 		KUNIT_ASSERT_FALSE(test, IS_ERR(popper));
+ 		kthread_bind(popper, pcpu);
+ 		wake_up_process(popper);
+@@ -284,7 +296,7 @@ static void op_run(struct kunit *test, bool remote_pop)
+ 
+ 	/*
+ 	 * Tear down: republish the slot (a push sets 'last' past 'head'),
+-	 * drain it, then drop every object and the pool.
++	 * and drain it.  op_fini() then drops every object and the pool.
+ 	 */
+ 	if (ctx->nreserve) {
+ 		obj = ctx->reserve[--ctx->nreserve];
+@@ -297,9 +309,6 @@ static void op_run(struct kunit *test, bool remote_pop)
+ 		while (objpool_pop(&ctx->pool))
+ 			;
+ 	}
+-	for (i = 0; i < OP_NR_OBJS; i++)
+-		objpool_drop(ctx->objs[i], &ctx->pool);
+-	objpool_fini(&ctx->pool);
+ }
+ 
+ static void objpool_test_nested_push(struct kunit *test)
+_
