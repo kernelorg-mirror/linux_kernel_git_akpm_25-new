@@ -1,6 +1,6 @@
 From: Shakeel Butt <shakeel.butt@linux.dev>
 Subject: cgroup/freezer: don't hold cgroup_mutex for cgroup.freeze
-Date: Mon, 30 Nov 2026 09:34:25 -0800
+Date: Fri, 04 Dec 2026 10:40:41 -0800
 
 cgroup.freeze holds cgroup_mutex while it walks the subtree and its tasks.
 cgroup_mutex kept freeze writers apart, gave new cgroups a stable parent
@@ -30,6 +30,16 @@ state, and blocked migrations. Replace it:
    can still run again if it moves while the states are being set, until
    the task walk reaches it.
 
+ - The first pass marks the cgroups whose state it changes, and the
+   second pass walks only those. A cgroup created during the walk
+   inherits the new state and needs no walk, also when it is created
+   below a subtree that the walk skipped. For a changed cgroup whose
+   subtree has no tasks, the first pass also emits the trace event and
+   updates the frozen state, so the second pass can skip the branch. In
+   an 8-CPU VM without lock debugging, a freeze or thaw write to a cgroup
+   with 1,024 empty children took a median of 183 us, against 416 us with
+   two full passes and 273 us before this patch.
+
  - A task can also move before the walk reaches it, with
    JOBCTL_TRAP_FREEZE still set from an earlier freeze.
    cgroup_freezer_migrate_task() returned early for it, and the task froze
@@ -57,9 +67,10 @@ task moved ahead of the walk stays frozen, a task whose migration fails
 during the walk ends up in its cgroup's state, and frozen_usec stays
 sane. The test_freezer selftest passes with lockdep on.
 
-Link: https://patch.msgid.link/20261130173425.4117363-12-shakeel.butt@linux.dev
+Link: https://patch.msgid.link/20261204184041.1489976-13-shakeel.butt@linux.dev
 Signed-off-by: Shakeel Butt <shakeel.butt@linux.dev>
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Co-developed-by: Andrew Morton <akpm@linux-foundation.org>
 Cc: Tejun Heo <tj@kernel.org>
 Cc: Johannes Weiner <hannes@cmpxchg.org>
 Cc: Michal Koutný <mkoutny@suse.com>
@@ -72,15 +83,15 @@ Cc: Suren Baghdasaryan <surenb@google.com>
 Cc: T.J. Mercier <tjmercier@google.com>
 Cc: Usama Arif <usama.arif@linux.dev>
 
- include/linux/cgroup-defs.h |    7 +
+ include/linux/cgroup-defs.h |   13 ++
  include/linux/cgroup.h      |    2 
- kernel/cgroup/cgroup.c      |   64 ++++++++------
- kernel/cgroup/freezer.c     |  152 +++++++++++++++++++++++++---------
- 4 files changed, 162 insertions(+), 63 deletions(-)
+ kernel/cgroup/cgroup.c      |   64 ++++++++----
+ kernel/cgroup/freezer.c     |  169 ++++++++++++++++++++++++++--------
+ 4 files changed, 188 insertions(+), 60 deletions(-)
 
 --- a/include/linux/cgroup-defs.h~cgroup-freezer-dont-hold-cgroup_mutex-for-cgroupfreeze
 +++ a/include/linux/cgroup-defs.h
-@@ -455,6 +455,13 @@ struct cgroup_rstat_base_cpu {
+@@ -455,12 +455,25 @@ struct cgroup_rstat_base_cpu {
  };
  
  struct cgroup_freezer_state {
@@ -94,6 +105,18 @@ Cc: Usama Arif <usama.arif@linux.dev>
  	/* Should the cgroup and its descendants be frozen. */
  	bool freeze;
  
+ 	/* Should the cgroup actually be frozen? */
+ 	bool e_freeze;
+ 
++	/*
++	 * The cgroup_freeze() call that last changed e_freeze.  Only
++	 * cgroup_freeze() uses it, with cgroup_freeze_mutex held.
++	 */
++	unsigned int walk_seq;
++
+ 	/* Fields below are protected by css_set_lock */
+ 
+ 	/* Number of frozen descendant cgroups */
 --- a/include/linux/cgroup.h~cgroup-freezer-dont-hold-cgroup_mutex-for-cgroupfreeze
 +++ a/include/linux/cgroup.h
 @@ -936,7 +936,7 @@ static inline void cgroup_sk_free(struct
@@ -107,7 +130,7 @@ Cc: Usama Arif <usama.arif@linux.dev>
  
 --- a/kernel/cgroup/cgroup.c~cgroup-freezer-dont-hold-cgroup_mutex-for-cgroupfreeze
 +++ a/kernel/cgroup/cgroup.c
-@@ -4419,7 +4419,7 @@ static int cgroup_freeze_show(struct seq
+@@ -4450,7 +4450,7 @@ static int cgroup_freeze_show(struct seq
  {
  	struct cgroup *cgrp = seq_css(seq)->cgroup;
  
@@ -116,7 +139,7 @@ Cc: Usama Arif <usama.arif@linux.dev>
  
  	return 0;
  }
-@@ -4438,15 +4438,20 @@ static ssize_t cgroup_freeze_write(struc
+@@ -4469,15 +4469,20 @@ static ssize_t cgroup_freeze_write(struc
  	if (freeze < 0 || freeze > 1)
  		return -ERANGE;
  
@@ -140,8 +163,8 @@ Cc: Usama Arif <usama.arif@linux.dev>
 +	return ret ?: nbytes;
  }
  
- static void __cgroup_kill(struct cgroup *cgrp)
-@@ -4780,7 +4785,12 @@ static int cgroup_add_file(struct cgroup
+ /*
+@@ -4824,7 +4829,12 @@ static int cgroup_add_file(struct cgroup
  
  		timer_setup(&cfile->notify_timer, cgroup_file_notify_timer, 0);
  		spin_lock_init(&cfile->lock);
@@ -155,7 +178,7 @@ Cc: Usama Arif <usama.arif@linux.dev>
  	}
  
  	return 0;
-@@ -5038,7 +5048,8 @@ void cgroup_file_notify(struct cgroup_fi
+@@ -5082,7 +5092,8 @@ void cgroup_file_notify(struct cgroup_fi
  	unsigned long flags, last, next;
  	struct kernfs_node *kn = NULL;
  
@@ -165,7 +188,7 @@ Cc: Usama Arif <usama.arif@linux.dev>
  		return;
  
  	if (timer_pending(&cfile->notify_timer))
-@@ -6286,23 +6297,7 @@ static struct cgroup *cgroup_create(stru
+@@ -6330,23 +6341,7 @@ static struct cgroup *cgroup_create(stru
  	for_each_subsys(ss, i)
  		RCU_INIT_POINTER(cgrp->e_css[i], cgroup_e_css(parent, ss));
  
@@ -189,7 +212,7 @@ Cc: Usama Arif <usama.arif@linux.dev>
  
  	if (notify_on_release(parent))
  		set_bit(CGRP_NOTIFY_ON_RELEASE, &cgrp->flags);
-@@ -6321,6 +6316,27 @@ static struct cgroup *cgroup_create(stru
+@@ -6365,6 +6360,27 @@ static struct cgroup *cgroup_create(stru
  
  	/* allocation complete, commit to creation */
  	spin_lock_irq(&css_set_lock);
@@ -217,7 +240,7 @@ Cc: Usama Arif <usama.arif@linux.dev>
  	for (i = 0; i < level; i++) {
  		tcgrp = cgrp->ancestors[i];
  		tcgrp->nr_descendants++;
-@@ -6333,9 +6349,9 @@ static struct cgroup *cgroup_create(stru
+@@ -6377,9 +6393,9 @@ static struct cgroup *cgroup_create(stru
  		if (cgrp->freezer.e_freeze)
  			tcgrp->freezer.nr_frozen_descendants++;
  	}
@@ -318,7 +341,7 @@ Cc: Usama Arif <usama.arif@linux.dev>
  		return;
  
  	/*
-@@ -257,55 +284,75 @@ void cgroup_freezer_migrate_task(struct
+@@ -257,55 +284,96 @@ void cgroup_freezer_migrate_task(struct
  	cgroup_freeze_task(task, test_bit(CGRP_FREEZE, &dst->flags));
  }
  
@@ -330,6 +353,9 @@ Cc: Usama Arif <usama.arif@linux.dev>
 + */
 +static DEFINE_MUTEX(cgroup_freeze_mutex);
 +
++/* Numbers the cgroup_freeze() calls, protected by cgroup_freeze_mutex */
++static unsigned int cgroup_freeze_seq;
++
 +int cgroup_freeze(struct cgroup *cgrp, bool freeze)
  {
  	struct cgroup_subsys_state *css;
@@ -338,6 +364,7 @@ Cc: Usama Arif <usama.arif@linux.dev>
  	bool applied = false;
 -	u64 ts_nsec;
 -	bool old_e;
++	unsigned int seq;
 +	int ret = 0;
  
 -	lockdep_assert_held(&cgroup_mutex);
@@ -362,6 +389,7 @@ Cc: Usama Arif <usama.arif@linux.dev>
 +	}
 +	WRITE_ONCE(cgrp->freezer.freeze, freeze);
 +	spin_unlock_irq(&css_set_lock);
++	seq = ++cgroup_freeze_seq;
  
  	/*
 -	 * Propagate changes downwards the cgroup tree.
@@ -372,7 +400,8 @@ Cc: Usama Arif <usama.arif@linux.dev>
 +	 * parent under css_set_lock and become visible to this walk in the same
 +	 * critical section, see cgroup_create().  Removed cgroups are skipped.
 +	 * A cgroup removed during the walk only has exiting tasks, and
-+	 * cgroup_update_frozen() leaves it alone.
++	 * cgroup_update_frozen() leaves it alone.  The first pass marks the
++	 * cgroups it changes with @seq for the second pass.
  	 */
 +	rcu_read_lock();
  	css_for_each_descendant_pre(css, &cgrp->self) {
@@ -405,13 +434,25 @@ Cc: Usama Arif <usama.arif@linux.dev>
  			css = css_rightmost_descendant(css);
  			continue;
  		}
--
--		/*
--		 * Do change actual state: freeze or unfreeze.
--		 */
--		cgroup_do_freeze(dsct, freeze, ts_nsec);
 +		dsct->freezer.e_freeze = e_freeze;
++		dsct->freezer.walk_seq = seq;
 +		cgroup_set_freeze(dsct, e_freeze);
+ 
+ 		/*
+-		 * Do change actual state: freeze or unfreeze.
++		 * No task in an empty subtree needs to be signalled.  Update its
++		 * frozen state now, so that the second pass can skip the whole
++		 * branch.  Tasks that enter it later get the new CGRP_FREEZE
++		 * state when they fork or migrate.
+ 		 */
+-		cgroup_do_freeze(dsct, freeze, ts_nsec);
++		if (!cgroup_is_populated(dsct)) {
++			if (e_freeze)
++				TRACE_CGROUP_PATH(freeze, dsct);
++			else
++				TRACE_CGROUP_PATH(unfreeze, dsct);
++			cgroup_update_frozen(dsct);
++		}
 +		spin_unlock_irq(&css_set_lock);
  		applied = true;
  	}
@@ -419,22 +460,24 @@ Cc: Usama Arif <usama.arif@linux.dev>
  
  	/*
  	 * Even if the actual state hasn't changed, let's notify a user.
-@@ -319,5 +366,34 @@ void cgroup_freeze(struct cgroup *cgrp,
+@@ -319,5 +387,36 @@ void cgroup_freeze(struct cgroup *cgrp,
  		TRACE_CGROUP_PATH(notify_frozen, cgrp,
  				  test_bit(CGRP_FROZEN, &cgrp->flags));
  		cgroup_file_notify(&cgrp->events_file);
 +		goto out_unlock;
-+	}
+ 	}
 +
 +	/*
 +	 * Do change actual state: freeze or unfreeze the tasks of the cgroups
-+	 * changed above.  A descendant with its own freeze set kept its state,
-+	 * and so did its subtree.  Only writers, which hold
-+	 * cgroup_freeze_mutex, change freeze.
++	 * changed above, and only of those.  A cgroup that the first pass didn't
++	 * mark kept its state, was removed, or was created after the first pass
++	 * visited its parent, and so was its whole subtree.  Subtrees without
++	 * tasks were done in the first pass.
 +	 */
 +	rcu_read_lock();
 +	css_for_each_descendant_pre(css, &cgrp->self) {
-+		if (css != &cgrp->self && css->cgroup->freezer.freeze) {
++		if (css->cgroup->freezer.walk_seq != seq ||
++		    !cgroup_is_populated(css->cgroup)) {
 +			css = css_rightmost_descendant(css);
 +			continue;
 +		}
@@ -447,7 +490,7 @@ Cc: Usama Arif <usama.arif@linux.dev>
 +
 +		rcu_read_lock();
 +		css_put(css);
- 	}
++	}
 +	rcu_read_unlock();
 +
 +out_unlock:
