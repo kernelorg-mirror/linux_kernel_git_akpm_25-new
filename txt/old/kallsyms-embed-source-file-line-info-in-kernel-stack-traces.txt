@@ -1,116 +1,148 @@
 From: Sasha Levin <sashal@kernel.org>
 Subject: kallsyms: embed source file:line info in kernel stack traces
-Date: Sun, 22 Mar 2026 09:15:40 -0400
+Date: Fri, 06 Nov 2026 08:24:29 -0500
 
 Patch series "kallsyms: embed source file:line info in kernel stack
-traces", v4.
+traces", v11.
 
-This series adds CONFIG_KALLSYMS_LINEINFO, which embeds source file:line
-information directly in the kernel image so that stack traces annotate
-every frame with the originating source location - no external tools, no
-debug symbols at runtime, and safe to use in NMI/panic context.
+CONFIG_KALLSYMS_LINEINFO embeds a compact address-to-line lookup table in
+the kernel image so stack traces print source locations directly, without
+decode_stacktrace.sh or a vmlinux with debug info at runtime:
 
-Motivation
-==========
+  default_idle+0x9/0x10 (arch/x86/kernel/process.c:768)
+  default_idle_call+0x6e/0xb0 (kernel/sched/idle.c:122)
+  do_idle+0x38f/0x660 (kernel/sched/idle.c:199)
+  cpu_startup_entry+0x4e/0x60 (kernel/sched/idle.c:453)
+  rest_init+0x277/0x280 (init/main.c:732)
+  common_startup_64+0x13e/0x158 (arch/x86/kernel/head_64.S:418)
 
-The recent "slowly decommission bugzilla?" thread surfaced a recurring
-problem: when users encounter kernel crashes they see stack traces like
-`func+0x1ec/0x240` but have no way to identify which subsystem or
-maintainer to contact.  Richard Weinberger proposed building a database
-mapping symbols to source files using nm/DWARF.  Linus pointed to
-scripts/decode_stacktrace.sh as the existing solution.  But as the
-discussion progressed, it became clear that decode_stacktrace.sh has
-significant practical barriers that prevent it from being useful in the
-common case.
+Patch 2 extends this to loadable modules, patch 3 delta-compresses the
+tables, patch 4 adds KUnit coverage.
 
-Problems with scripts/decode_stacktrace.sh
-==========================================
+Why this is useful
+==================
 
-- Requires debug symbols: the script needs vmlinux with DWARF debug
-  info. Many distros don't retain debug symbols for older or security
-  kernels, and even when available, asking users to obtain matching
-  debuginfo packages is a significant hurdle.
+A stack trace in a bug report is usually all you get.  The reporter has
+already rebooted, the machine belongs to a customer, or the failure came
+out of an automated run that tore its environment down an hour ago.  What
+lands in the report is a list of symbol+offset frames:
 
-- Requires toolchain: users need addr2line and nm installed.
+  ext4_do_update_inode+0x2a1/0x4c0
+  ext4_mark_iloc_dirty+0x5f/0x210
+  __ext4_mark_inode_dirty+0x9c/0x330
 
-- Version-matching requirement: debug symbols must exactly match the
-  running kernel binary.
+Turning that into source locations requires the exact vmlinux that
+produced it, with debug info, fed to decode_stacktrace.sh or addr2line.
+In practice that artifact is the thing that is missing:
 
-What this series does
-=====================
+- Distributions strip the shipped kernel and put debug info in a separate
+  package of a few hundred megabytes that is not installed by default.
+  Fetching it after the fact only helps if it still matches the build that
+  crashed, and on a machine that has been updated since, it does not.
 
-Patch 1: CONFIG_KALLSYMS_LINEINFO
+- A reporter who rebuilds "the same" kernel to decode the trace does not
+  get the same offsets.  A different compiler version, one changed config
+  option, or a different link order moves symbols around.  The decode then
+  yields plausible but wrong line numbers, which is worse than yielding
+  none, because nothing flags it as wrong.
 
-At build time, a host tool (scripts/gen_lineinfo) reads DWARF .debug_line
-from vmlinux, extracts address-to-file:line mappings, and embeds them as
-sorted lookup tables in .rodata.  At runtime, kallsyms_lookup_lineinfo()
-binary-searches the table and __sprint_symbol() appends "(file:line)" to
-each stack frame.  NMI/panic- safe (no locks, no allocations),
-KASLR-compatible.
+- Panics captured through pstore/ramoops, a serial console, a photograph
+  of a screen, or a customer's ticket system arrive as text.  There is no
+  binary left to go back to.
 
-Patch 2: CONFIG_KALLSYMS_LINEINFO_MODULES
+The usual answer, "please rebuild with CONFIG_DEBUG_INFO and reproduce",
+quietly ends a good share of investigations: the reproducer is rare, the
+machine is in production, or the reporter has moved on.  With the table
+embedded, the trace above decodes itself at the point it is printed, on
+the machine that crashed, with no second artifact to find.
 
-Extends lineinfo to loadable modules.  Each .ko gets a .mod_lineinfo
-section embedded at build time.  The module loader picks it up at load
-time.  Same zero-allocation, NMI-safe lookup.
+Two cases go beyond convenience, because symbol+offset cannot express
+them at all:
 
-Patch 3: delta compression
+- Inlining.  A frame names the outermost function that survived inlining,
+  so an oops inside a static helper or a header inline reports the caller.
+  The offset is the only clue about which inlined body faulted, and it is
+  not a clue anyone can follow without the binary.  A file:line points
+  into the header the code actually came from.
 
-Block-indexed delta-encoding with LEB128 varints, implementing the
-approach suggested by Juergen Gross in the RFC review.  Reduces overhead
-from ~44 MiB to ~11 MiB (~3.7 bytes/entry), addressing the primary size
-concern from the RFC.
+- Assembly.  Frames in .S files have no useful decode in a plain trace;
+  here they resolve like any other, for instance
+  arch/x86/entry/entry_64.S:121.
 
-Patch 4: KUnit tests
+Module frames are the worst case today, since decoding them needs the
+matching .ko, built with debug info and kept from the build that ran.
+Patch 2 makes them self-annotating, which matters most for out-of-tree and
+vendor modules, where the person reading the trace rarely has that.
 
-30 KUnit tests covering the lineinfo lookup paths, delta-decode logic,
-boundary conditions, and integration with the backtrace formatting APIs.
+For anyone triaging at scale, syzbot-style pipelines, distribution crash
+aggregation, kdump fleets, traces that carry file:line can be clustered by
+source location instead of by symbol+offset, which changes from build to
+build.  The same trace text stays comparable across kernel versions for
+far longer.
 
-Example output
-==============
+The feature is opt-in and bounded.  On x86_64 defconfig + CONFIG_DEBUG_INFO
+the stripped image grows 8.0 MiB (52.2 -> 60.2 MiB, +15.3%) with the
+compression in 3/4.  There is no cost on any hot path: the tables are
+read-only data, consulted when formatting offset-bearing symbols, with no
+locks and no allocations, so the lookup is safe from NMI and panic
+context.  Lookups use offsets from _text, so KASLR does not disturb them,
+and nothing is needed at runtime: no debuginfod, no symbol server, no
+network.
 
-  [   11.206749]  dump_stack_lvl+0x5d/0x80 (lib/dump_stack.c:94)
-  [   11.207403]  vpanic+0x36e/0x620 (kernel/panic.c:650)
-  [   11.209324]  panic+0xc9/0xd0 (kernel/panic.c:787)
-  [   11.213312]  sysrq_handle_crash+0x1a/0x20 (drivers/tty/sysrq.c:154)
-  [   11.214005]  __handle_sysrq.cold+0x66/0x256 (drivers/tty/sysrq.c:611)
-  [   11.214712]  write_sysrq_trigger+0x65/0x80 (drivers/tty/sysrq.c:1221)
-  [   11.215424]  proc_reg_write+0x1bd/0x3c0 (fs/proc/inode.c:330)
-  [   11.216061]  vfs_write+0x1c6/0xff0 (fs/read_write.c:686)
-  [   11.218848]  ksys_write+0xfa/0x200 (fs/read_write.c:740)
-  [   11.222394]  do_syscall_64+0xf3/0x690 (arch/x86/entry/syscall_64.c:63)
+The information all of this rests on already exists at build time.  Today
+it is discarded at the end of the build and asked for again, months later,
+from whoever hit the bug.  This series keeps 8 MiB of it instead.
 
-Size impact
-===========
+Tool use
+========
 
-Measured with a Debian kernel config:
+LLM coding assistants were used throughout this series: for parts of the
+implementation, for review passes over each version, and to build the
+DWARF fixtures and checking scripts behind the testing below.
 
-- bzImage: +3.6 MiB (14 MiB -> 18 MiB, +26%)
-- Runtime memory: +5.9 MiB (text+data+bss)
-- Code overhead: +5.0 KiB (.text, lookup functions only)
-- Data overhead: +5.9 MiB (.data, lineinfo tables)
+Testing
+=======
 
-Lineinfo data breakdown:
+v11 on v7.4-rc1:
 
-- lineinfo_data (delta-compressed): 5,728 KiB (97%)
-- lineinfo_block_addrs: 99 KiB
-- lineinfo_block_offsets: 99 KiB
-- lineinfo_filenames: 111 KiB
-- lineinfo_file_offsets: 17 KiB
-
-The ~5.9 MiB is after 2.7x delta compression; uncompressed would be ~16
-MiB.  This is a fraction of the cost of shipping full DWARF debug info
-(hundreds of MiB), which distros must store and serve for every kernel
-version.
-
-For distros, maintaining debug symbol repositories is expensive: storage,
-mirrors, and CDN bandwidth for hundreds of MiB per kernel build add up
-quickly.  A ~5.9 MiB increase in the kernel image itself is a modest cost
-that eliminates the need for users to find, download, and version-match
-debuginfo packages just to make a crash report useful.
-
-For developers, the file:line annotations appear immediately in crash
-traces - no post-processing with decode_stacktrace.sh needed.
+- KUnit under QEMU, x86_64 defconfig + CONFIG_DEBUG_INFO (KVM), arm64
+  defconfig and arm multi_v7_defconfig + CONFIG_THUMB2_KERNEL (TCG):
+    x86_64 =y                                       31 passed, 1 skipped
+    x86_64 =m                                       31 passed, 1 skipped
+    x86_64 =m, CONFIG_KALLSYMS_LINEINFO_MODULES=n    8 passed, 24 skipped
+    x86_64 =m, LLVM=1                               31 passed, 1 skipped
+    arm64 =y                                        31 passed, 1 skipped
+    arm64 =m                                        31 passed, 1 skipped
+    arm =y                                          31 passed, 1 skipped
+  No failures.  The skips are the module-only test in =y builds and,
+  without module lineinfo, every test that needs it.
+- arm64: the KUnit module, fuse, cuse, netfs, overlay and the two
+  aes-neon modules load, and SysRq-l frames are annotated, module frames
+  included.
+- x86_64 with CONFIG_MEM_ALLOC_PROFILING: sit.ko and kvm.ko load and
+  their tags show up in /proc/allocinfo.
+- Every module of x86_64 (GCC and Clang), i386, arm64, arm
+  (multi_v7_defconfig with ARM_MODULE_PLTS), riscv64, ppc64 and ppc32
+  builds, 3,621 in all, has the sections, sizes, flags and
+  __start_/__stop_ symbols that v7.4-rc1's single module.lds link gives
+  it, except where it cannot matter: with GNU ld on x86 .note.GNU-stack
+  comes out as SHT_NOTE, and on arm .ARM.attributes is merged with the
+  table object's and each unwind index gains an EXIDX_CANTUNWIND entry
+  for the address just past its last function.
+- For every build, the table generated from the final vmlinux is the one
+  linked into it, including ppc64, which takes the regeneration pass.
+- Run on the vmlinux and every module of those builds, gen_lineinfo emits
+  the same tables as v10's except for the fixes above: on ppc64,
+  xt_SECMARK.ko and lkdtm.ko lose the misplaced rows, and the line-0
+  entries v10 copied onto symbol starts are gone (3 on x86_64, 9 on
+  i386, 1 with Clang, 681 on ppc64), which changes no lookup.  The v9
+  results below therefore still apply to the generator.
+- Each of the four patches builds standalone with no warnings.  A rebuild
+  with nothing changed relinks nothing, and touching
+  scripts/gen_lineinfo.c relinks vmlinux and every module.
+- x86_64 defconfig built with -ffunction-sections, where sequences of one
+  compile unit sit back to back: KUnit =y 31 passed, 1 skipped, and the
+  vmlinux table is v10's less one line-0 entry.
 
 
 This patch (of 4):
@@ -141,59 +173,85 @@ file and line number information:
 
 At build time, a new host tool (scripts/gen_lineinfo) reads DWARF
 .debug_line from vmlinux using libdw (elfutils), extracts all
-address-to-file:line mappings, and generates an assembly file with sorted
-parallel arrays (offsets from _text, file IDs, and line numbers).  These
-are linked into vmlinux as .rodata.
+address-to-file:line mappings, and generates an assembly file with
+sorted parallel arrays (offsets from _text, file IDs, and line
+numbers). These are linked into vmlinux as .rodata.
 
-At runtime, kallsyms_lookup_lineinfo() does a binary search on the table
-and __sprint_symbol() appends "(file:line)" to each stack frame.  The
-lookup uses offsets from _text so it works with KASLR, requires no locks
-or allocations, and is safe in any context including panic.
+At runtime, kallsyms_lookup_lineinfo() does a binary search on the
+table and __sprint_symbol() appends "(file:line)" to each stack frame.
+The lookup uses offsets from _text so it works with KASLR, requires no
+locks or allocations, and is safe in any context including panic.
 
-The feature requires CONFIG_DEBUG_INFO (for DWARF data) and elfutils
-(libdw-dev) on the build host.
+The suffix is appended for every symbol variant that already prints an
+offset, so %pS, %pSb and the %pB backtrace forms all carry it: arm64
+prints frames with %pSb and the generic stack_trace_print() uses %pS.
+sprint_symbol_no_offset(), which backs lowercase %ps, stays bare
+because callers suffix it with a literal "()".
 
-Memory footprint measured with a 1852-option x86_64 config:
+A line program emits several rows per address, and every row but the
+last covers zero bytes, so the generator keeps the last row at each
+address.  That is the row addr2line reports, and for an inlined call it
+names the inlined body rather than the call site.
 
-  Table: 4,597,583 entries from 4,841 source files
-    lineinfo_addrs[]     4,597,583 x u32  = 17.5 MiB
-    lineinfo_file_ids[]  4,597,583 x u16  =  8.8 MiB
-    lineinfo_lines[]     4,597,583 x u32  = 17.5 MiB
-    file_offsets + filenames              ~  0.1 MiB
-    Total .rodata increase:              ~ 44.0 MiB
+Rows the compiler marks with line 0 declare that no source location
+applies from there on (DWARF5 6.2.2), and the end of a line program's
+sequence says the same of the bytes past it.  Both are kept, as entries
+whose line is zero that the lookup reads as "no annotation", so an
+address the compiler deliberately left unattributed reports nothing
+instead of inheriting the line above it.
 
-  vmlinux (stripped):  529 MiB -> 573 MiB  (+44 MiB / +8.3%)
+The feature requires CONFIG_DEBUG_INFO (for DWARF data) and libelf
+and libdw (from elfutils) on the build host.
 
-Note: this probably won't be something we roll into "production", but it
-might be useful for the average user given the relatively low memory
-footprint, in canary deployments for hyperscalers, or by default for folks
-who run tests/fuzzing/etc.
+Memory footprint, measured with:
 
-Disclaimer: this was vibe coded over an afternoon with an AI coding
-assistant.
+  make ARCH=x86_64 O=$B defconfig
+  ./scripts/config --file $B/.config -e DEBUG_INFO \
+                                     -e DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT
+  make ARCH=x86_64 O=$B olddefconfig && make ARCH=x86_64 O=$B -j$(nproc)
+  strip -g $B/vmlinux -o vmlinux.nodbg && stat -c %s vmlinux.nodbg
 
-The .config used for testing is a simple KVM guest configuration for
-local development and testing.
+  Table: 1,657,663 entries from 4,234 source files
+    lineinfo_addrs[]     1,657,663 x u32  =  6.3 MiB
+    lineinfo_file_ids[]  1,657,663 x u16  =  3.2 MiB
+    lineinfo_lines[]     1,657,663 x u32  =  6.3 MiB
+    file_offsets + filenames              =  0.1 MiB
+    Total .rodata increase:               = 15.9 MiB
 
-Assisted-by: Claude:claude-opus-4-6
-Link: https://lore.kernel.org/20260322131543.971079-1-sashal@kernel.org
-Link: https://lore.kernel.org/20260322131543.971079-2-sashal@kernel.org
+  vmlinux (stripped):  52.2 MiB -> 68.2 MiB  (+16.0 MiB / +30.6%)
+
+That is the cost of the uncompressed format introduced here; the delta
+compression added later in this series brings it down to +8.0 MiB
+(+15.3%) on the same config.
+
+Link: https://lore.kernel.org/20261106132432.248387-1-sashal@kernel.org
+Link: https://patch.msgid.link/20261106132432.248387-2-sashal@kernel.org
 Signed-off-by: Sasha Levin <sashal@kernel.org>
-Cc: Geert Uytterhoeven <geert@linux-m68k.org>
-Cc: Greg Kroah-Hartman <gregkh@linuxfoundation.org>
-Cc: Helge Deller <deller@gmx.de>
-Cc: James Bottomley <james.bottomley@HansenPartnership.com>
-Cc: Jonathan Corbet <corbet@lwn.net>
-Cc: Juegren Gross <jgross@suse.com>
-Cc: Kees Cook <kees@kernel.org>
-Cc: Laurent Pinchart <laurent.pinchart@ideasonboard.com>
-Cc: Luis Chamberalin <mcgrof@kernel.org>
+Suggested-by: Petr Pavlu <petr.pavlu@suse.com>
+Tested-by: Helge Deller <deller@gmx.de>   # parisc
+  Link: https://lore.kernel.org/3aad6baa-c5e7-49a6-939f-b95b062b6be6@gmx.de
+Acked-by: Helge Deller <deller@gmx.de>
 Cc: Masahiro Yamada <masahiroy@kernel.org>
-Cc: Nathan Chancellor <nathan@kernel.org>
-Cc: Peter Zijlstra <peterz@infradead.org>
-Cc: Petr Mladek <pmladek@suse.com>
-Cc: Petr Pavlu <petr.pavlu@suse.com>
-Cc: Randy Dunlap <rdunlap@infradead.org>
+Cc: Luis Chamberlain <mcgrof@kernel.org>
+Cc: Linus Torvalds <torvalds@linux-foundation.org>
 Cc: Richard Weinberger <richard@nod.at>
+Cc: Juergen Gross <jgross@suse.com>
+Cc: Geert Uytterhoeven <geert@linux-m68k.org>
+Cc: James Bottomley <james.bottomley@hansenpartnership.com>
+Cc: Jonathan Corbet <corbet@lwn.net>
+Cc: Nathan Chancellor <nathan@kernel.org>
+Cc: Nicolas Schier <nsc@kernel.org>
+Cc: Daniel Gomez <da.gomez@kernel.org>
+Cc: Aaron Tomlin <atomlin@atomlin.com>
+Cc: Greg Kroah-Hartman <gregkh@linuxfoundation.org>
+Cc: Petr Mladek <pmladek@suse.com>
 Cc: Steven Rostedt <rostedt@goodmis.org>
+Cc: Kees Cook <kees@kernel.org>
+Cc: Peter Zijlstra <peterz@infradead.org>
 Cc: Thorsten Leemhuis <linux@leemhuis.info>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Randy Dunlap <rdunlap@infradead.org>
+Cc: Laurent Pinchart <laurent.pinchart@ideasonboard.com>
+Cc: Vivian Wang <wangruikang@iscas.ac.cn>
+Cc: Zhen Lei <thunder.leizhen@huawei.com>
+Cc: Sami Tolvanen <samitolvanen@google.com>
