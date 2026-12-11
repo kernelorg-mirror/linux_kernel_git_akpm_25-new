@@ -1,0 +1,66 @@
+From: Suren Baghdasaryan <surenb@google.com>
+Subject: mm/show_mem: avoid unsafe locking when reporting allocation profiling
+Date: Thu, 10 Dec 2026 19:00:41 -0800
+
+With CONFIG_MEM_ALLOC_PROFILING=y, __show_mem() reports the top memory
+allocation tags.  __show_mem() can be reached from any context, including
+hardirq, NMI and panic, and the locking used for the report is not safe in
+all of them:
+
+1. __show_mem() takes mem_alloc_profiling_spinlock with spin_trylock().
+   On PREEMPT_RT spinlock_t is based on rtmutex and must not be acquired,
+   even with a trylock, from hardirq or NMI context.
+
+2. alloc_tag_top_users() takes alloc_tag_cttype->mod_lock with
+   down_read_trylock() and drops it with up_read(). The trylock never
+   blocks, but if a writer (module load/unload) queues up in the
+   meantime, up_read() has to take the rwsem's wait_lock and wake the
+   writer, which takes scheduler locks. From NMI this can deadlock if
+   the NMI interrupted a holder of one of those locks, and during panic
+   such a holder might have been stopped on another CPU. On PREEMPT_RT,
+   __rwbase_read_unlock() additionally uses raw_spin_lock_irq() and
+   raw_spin_unlock_irq(), enabling interrupts for a caller which had
+   them disabled.
+
+3. alloc_tag_top_users() drops alloc_tag_cttype->mod_lock before
+   returning raw struct codetag pointers to __show_mem(). Once the lock
+   is dropped, a concurrent module unload can free and NULL tag->counters
+   (and reuse the vm_module_tags slot) before __show_mem() calls
+   alloc_tag_read().
+
+Replace alloc_tag_top_users() and the printing loop in __show_mem() with
+alloc_tag_show_top_users(), keeping alloc_tag_cttype->mod_lock held across
+both tag collection and printing.  This prevents concurrent module unloads
+until reporting completes.
+
+Replace mem_alloc_profiling_spinlock with an atomic flag, which is safe in
+every context.
+
+Skip the report instead of trylocking the alloc_tag_cttype->mod_lock when
+dropping the lock would not be safe: in NMI, during panic, and on
+PREEMPT_RT in hardirq context or with interrupts disabled.
+
+As a result the "Memory allocations" section is no longer printed by
+__show_mem() calls made from those contexts.  Reports printed on OOM are
+not affected, including with panic_on_oom, since dump_header() runs before
+panic().
+
+Link: https://patch.msgid.link/20261211030041.2301648-4-surenb@google.com
+Fixes: 8147bc15b409 ("mm/show_mem: add trylock while printing alloc info")
+Fixes: 1438d349d16b ("lib: add memory allocations report in show_mem()")
+Signed-off-by: Suren Baghdasaryan <surenb@google.com>
+Closes: https://sashiko.dev/#/bug/linux-852c758c-0935-4ef7-b76a-6a9c8cd55b2a
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Hao Ge <hao.ge@linux.dev>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Brendan Jackman <brendan.jackman@linux.dev>
+Cc: Zi Yan <ziy@nvidia.com>
+Cc: Sebastian Andrzej Siewior <bigeasy@linutronix.de>
+Cc: <clrkwllms@kernel.org>
+Cc: Steven Rostedt <rostedt@goodmis.org>
+Cc: Pasha Tatashin <pasha.tatashin@soleen.com>
+Cc: Yueyang Pan <pyyjason@gmail.com>
+Cc: Usama Arif <usamaarif642@gmail.com>
+Cc: <stable@vger.kernel.org>
