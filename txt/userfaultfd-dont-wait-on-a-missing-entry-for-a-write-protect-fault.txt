@@ -1,0 +1,61 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: userfaultfd: don't wait on a missing entry for a write-protect fault
+Date: Fri, 11 Dec 2026 19:20:00 -0800
+
+A thread which takes a userfaultfd write-protect fault can be left asleep
+if its page table entry goes away before it queues.  It sleeps until a
+signal arrives or that address is unprotected or UFFDIO_WAKEd again.  A
+monitor which only protects and unprotects, and never reads fault
+messages, never wakes it.
+
+The fault sees the uffd bit in do_wp_page() and drops the page table lock.
+Before it queues in handle_userfault() the page is unmapped, by
+MADV_DONTNEED or by reclaim of a shmem page, and UFFDIO_WRITEPROTECT
+unprotects the range and finds nobody to wake.  userfaultfd_must_wait()
+then sees pte_none() and waits.  The same happens after an unprotect if
+the re-check reads the PTE while change_protection() has it cleared, for
+example for NUMA hinting.
+
+A missing entry needs userspace for a missing or a minor fault.  It is
+never write-protected: an unpopulated entry is write-protected with a PTE
+marker, which has its own test.  So do not wait for a write-protect fault
+when the PTE, the pmd or the hugetlb entry is missing.  The fault is
+retried and takes the path for a missing entry.
+
+This is much rarer than the race fixed by "userfaultfd: fix lost wakeup
+after UFFDIO_WRITEPROTECT unprotect": the unmap or the cleared PTE has to
+land in the same window as the unprotect.  It was found by reading the
+code and has not been reproduced.
+
+Fixes: 63b2d4174c4a ("userfaultfd: wp: add the writeprotect API to userfaultfd ioctl")
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Peter Xu <peterx@redhat.com>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Andrea Arcangeli <aarcange@redhat.com>
+Cc: Kiryl Shutsemau <kas@kernel.org>
+Cc: Lorenzo Stoakes <ljs@kernel.org>
+---
+Not built and not run.  Made against mm-new 4c0a6ba40323 on top of
+userfaultfd-fix-lost-wakeup-after-uffdio_writeprotect-unprotect.patch.
+patch --dry-run also applies it without that patch.
+
+A VM_UFFD_RWP fault goes through the same three tests and looks to have
+the same exposure.  It is left alone here: it has a different Fixes:
+target and I have not traced it fully.
+
+FOR THE TESTING CHAT
+
+Kernels: mm-new with
+userfaultfd-fix-lost-wakeup-after-uffdio_writeprotect-unprotect.patch
+(control), and the same with this patch on top.
+
+- Reproduce: as for that patch, with the same test-only delay before
+  handle_userfault() in do_wp_page() for one named task.  While the
+  writer is in the delay a second thread does madvise(MADV_DONTNEED) on
+  the page, then UFFDIO_WRITEPROTECT unprotect with wake.  Expect the
+  writer to hang on the control and to finish with this patch, with the
+  written byte read back.  Flag a hang with the patch.
+- Same for a THP (delay in wp_huge_pmd(), MADV_DONTNEED on the whole
+  huge page) and for a hugetlb page (delay in hugetlb_fault()).
+- Regression: tools/testing/selftests/mm uffd-unit-tests and uffd-stress
+  on anon, shmem and hugetlb.  Flag any new failure or hang.
