@@ -3,59 +3,90 @@ Subject: userfaultfd: don't wait on a missing entry for a write-protect fault
 Date: Fri, 11 Dec 2026 19:20:00 -0800
 
 A thread which takes a userfaultfd write-protect fault can be left asleep
-if its page table entry goes away before it queues.  It sleeps until a
-signal arrives or that address is unprotected or UFFDIO_WAKEd again.  A
-monitor which only protects and unprotects, and never reads fault
-messages, never wakes it.
+if the page is unmapped and then unprotected before the thread has put
+itself on the wait queue:
 
-The fault sees the uffd bit in do_wp_page() and drops the page table lock.
-Before it queues in handle_userfault() the page is unmapped, by
-MADV_DONTNEED or by reclaim of a shmem page, and UFFDIO_WRITEPROTECT
-unprotects the range and finds nobody to wake.  userfaultfd_must_wait()
-then sees pte_none() and waits.  The same happens after an unprotect if
-the re-check reads the PTE while change_protection() has it cleared, for
-example for NUMA hinting.
+  CPU0 (write fault)                   CPU1 (monitor)
 
-A missing entry needs userspace for a missing or a minor fault.  It is
-never write-protected: an unpopulated entry is write-protected with a PTE
-marker, which has its own test.  So do not wait for a write-protect fault
-when the PTE, the pmd or the hugetlb entry is missing.  The fault is
-retried and takes the path for a missing entry.
+  do_wp_page()
+    userfaultfd_pte_wp() is true
+    pte_unmap_unlock()
+                                       madvise(MADV_DONTNEED)
+                                         zap_pte_range()
+                                           the PTE is now none
+                                       userfaultfd_writeprotect()
+                                         mwriteprotect_range()
+                                           nothing to unprotect
+                                         wake_userfault()
+                                           CPU0 is not queued yet
+    handle_userfault(vmf, VM_UFFD_WP)
+      __add_wait_queue()
+      userfaultfd_must_wait()
+        pte_none(ptent): return true
+      schedule()
 
-This is much rarer than the race fixed by "userfaultfd: fix lost wakeup
-after UFFDIO_WRITEPROTECT unprotect": the unmap or the cleared PTE has to
-land in the same window as the unprotect.  It was found by reading the
-code and has not been reproduced.
+userfaultfd_must_wait() is there to catch a wakeup which came before
+__add_wait_queue(), but for pte_none() it returns true whatever the fault
+was.  That is right for VM_UFFD_MISSING and VM_UFFD_MINOR faults, which
+wait for userspace to fill in the PTE.  It is wrong for VM_UFFD_WP: a none
+PTE is not write-protected and the wakeup has been and gone.  CPU0 sleeps
+until it gets a signal or the monitor wakes that address again, which a
+monitor that never reads fault messages won't do.
+
+Return false there for VM_UFFD_WP, so that the fault is retried on the
+missing entry.  Do the same for pmd_none() and for huge_pte_none() in
+userfaultfd_huge_must_wait(), which wp_huge_pmd() and hugetlb_fault()
+reach the same way.  A write-protected unpopulated PTE holds a marker,
+and pte_is_uffd_marker() still waits for that.
+
+The PTE can also read as none while another change_protection() has it
+cleared between modify_prot_start_ptes() and modify_prot_commit_ptes().
+
+CPU1 has to do all this between CPU0's pte_unmap_unlock() and
+userfaultfd_must_wait(), so it is rare.  It was found by reading the
+code and has only been reproduced with a delay added there.
 
 Fixes: 63b2d4174c4a ("userfaultfd: wp: add the writeprotect API to userfaultfd ioctl")
 Cc: Mike Rapoport <rppt@kernel.org>
 Cc: Peter Xu <peterx@redhat.com>
 Cc: David Hildenbrand <david@kernel.org>
-Cc: Andrea Arcangeli <aarcange@redhat.com>
 Cc: Kiryl Shutsemau <kas@kernel.org>
 Cc: Lorenzo Stoakes <ljs@kernel.org>
 ---
-Not built and not run.  Made against mm-new 4c0a6ba40323 on top of
-userfaultfd-fix-lost-wakeup-after-uffdio_writeprotect-unprotect.patch.
-patch --dry-run also applies it without that patch.
+Testing:
 
-A VM_UFFD_RWP fault goes through the same three tests and looks to have
-the same exposure.  It is left alone here: it has a different Fixes:
-target and I have not traced it fully.
+To hit the window reliably, a test-only 2 second delay was added
+between dropping the fault locks and calling handle_userfault() in
+do_wp_page(), wp_huge_pmd() and hugetlb_fault().  One thread writes a
+populated, write-protected page.  During the delay another thread does
+MADV_DONTNEED on it and then unprotects it with UFFDIO_WRITEPROTECT.
+Nothing reads fault messages.
 
-FOR THE TESTING CHAT
+                              without patch   with patch
+  anon pte, do_wp_page        3/3 hung        3/3 completed
+  THP pmd, wp_huge_pmd        3/3 hung        3/3 completed
+  hugetlb                     3/3 hung        3/3 completed
+  shmem pte, do_wp_page       3/3 hung        3/3 completed
+  THP split in the window     3/3 hung        3/3 completed
 
-Kernels: mm-new with
-userfaultfd-fix-lost-wakeup-after-uffdio_writeprotect-unprotect.patch
-(control), and the same with this patch on top.
+With the patch the write completes right after the delay and the
+written value is seen.  UFFDIO_WRITEPROTECT_MODE_DONTWAKE, or migrating
+the page with move_pages() first, changes nothing.  With no delay the
+same sequence completes on both kernels.
 
-- Reproduce: as for that patch, with the same test-only delay before
-  handle_userfault() in do_wp_page() for one named task.  While the
-  writer is in the delay a second thread does madvise(MADV_DONTNEED) on
-  the page, then UFFDIO_WRITEPROTECT unprotect with wake.  Expect the
-  writer to hang on the control and to finish with this patch, with the
-  written byte read back.  Flag a hang with the patch.
-- Same for a THP (delay in wp_huge_pmd(), MADV_DONTNEED on the whole
-  huge page) and for a hugetlb page (delay in hugetlb_fault()).
-- Regression: tools/testing/selftests/mm uffd-unit-tests and uffd-stress
-  on anon, shmem and hugetlb.  Flag any new failure or hang.
+Faults which should still wait do so with the patch, and their messages
+are delivered:
+
+- region also registered MISSING or MINOR: the retried fault blocks as
+  a missing or minor fault (pte, pmd, shmem, hugetlb)
+- MADV_DONTNEED with no unprotect on shmem and hugetlb, where the
+  re-check finds a write-protect marker
+- UFFDIO_REGISTER_MODE_RWP read and write faults, with MADV_DONTNEED
+  before the access or while blocked: same with and without the patch
+
+A monitor which does read messages no longer gets a write-protect
+message for the missing entry.
+
+A write-protect fault loop which takes the re-check on every fault showed
+no performance difference (medians of six 20 second runs: 84895 faults/sec
+without the patch, 83629 with it).

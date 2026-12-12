@@ -1,0 +1,85 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: userfaultfd: let UFFDIO_ZEROPAGE fill a uffd-wp marker
+Date: Fri, 11 Dec 2026 22:10:00 -0800
+
+UFFDIO_ZEROPAGE fails with -EEXIST on an address whose missing fault it is
+meant to resolve, when a uffd-wp marker sits in the PTE.  The faulting
+thread is not woken.  A monitor which takes -EEXIST to mean "already
+filled" and does UFFDIO_WAKE sends the thread round the same fault
+forever.
+
+That happens for a range registered MISSING|WP in two cases:
+
+- a MAP_PRIVATE shmem or file mapping: UFFDIO_WRITEPROTECT on a none
+  PTE installs a marker, and UFFDIO_ZEROPAGE on a private mapping goes
+  to mfill_atomic_pte_zeropage()
+
+- an anonymous mapping with UFFD_FEATURE_WP_UNPOPULATED
+
+A read of the marked address goes handle_pte_marker() -> do_pte_missing()
+and reports a VM_UFFD_MISSING fault.  mfill_atomic_pte_zeropage() then
+refuses anything but pte_none().  mfill_atomic_install_pte(), which
+UFFDIO_COPY uses, already accepts a marker for this reason.
+
+Accept a uffd-wp marker in mfill_atomic_pte_zeropage() too, and keep the
+write protection it held on the zero page PTE, as do_anonymous_page()
+does, so a later write is still reported.
+
+Found by reading the code.  Not reproduced.
+
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Peter Xu <peterx@redhat.com>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Kiryl Shutsemau <kas@kernel.org>
+Cc: Lorenzo Stoakes <ljs@kernel.org>
+---
+Not built and not run.  Made against mm-new 4c0a6ba40323 plus
+userfaultfd-fix-lost-wakeup-after-uffdio_writeprotect-unprotect.patch
+and userfaultfd-dont-wait-on-a-missing-entry-for-a-write-protect-fault.patch;
+it does not touch the lines those change.
+
+No Fixes: yet.  The private-mapping case dates from write-protect
+markers for shmem (v5.19) and the anonymous case from
+UFFD_FEATURE_WP_UNPOPULATED (v6.4).  git.kernel.org was not reachable
+from here to pin the commits.  Mainline 7.4-rc6 has the same code.
+
+FOR THE TESTING CHAT
+
+- MAP_PRIVATE memfd (shmem) range, populated nothing, registered
+  MISSING|WP, UFFDIO_WRITEPROTECT the range.  A thread reads one page.
+  The monitor reads the missing-fault message and does UFFDIO_ZEROPAGE.
+  Without the patch expect -EEXIST and the reader still blocked; with
+  it, success, the reader sees zeros, and a following write delivers a
+  write-protect message.
+- Same on anonymous memory with UFFD_FEATURE_WP_UNPOPULATED.
+- Regression: uffd-unit-tests and uffd-stress.
+
+ mm/userfaultfd.c |    8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+--- a/mm/userfaultfd.c~userfaultfd-let-uffdio_zeropage-fill-a-uffd-wp-marker
++++ a/mm/userfaultfd.c
+@@ -618,7 +618,7 @@ static int mfill_atomic_pte_zeropage(str
+ 	struct vm_area_struct *dst_vma = state->vma;
+ 	unsigned long dst_addr = state->dst_addr;
+ 	pmd_t *dst_pmd = state->pmd;
+-	pte_t _dst_pte, *dst_pte;
++	pte_t _dst_pte, *dst_pte, dst_ptep;
+ 	spinlock_t *ptl;
+ 	int ret;
+ 
+@@ -637,7 +637,11 @@ static int mfill_atomic_pte_zeropage(str
+ 		goto out_unlock;
+ 	}
+ 	ret = -EEXIST;
+-	if (!pte_none(ptep_get(dst_pte)))
++	dst_ptep = ptep_get(dst_pte);
++	/* A uffd-wp marker holds no data, only the protection: keep that */
++	if (pte_is_uffd_wp_marker(dst_ptep))
++		_dst_pte = pte_mkuffd(_dst_pte);
++	else if (!pte_none(dst_ptep))
+ 		goto out_unlock;
+ 	set_pte_at(dst_vma->vm_mm, dst_addr, dst_pte, _dst_pte);
+ 	/* No need to invalidate - it was non-present before */
+_
