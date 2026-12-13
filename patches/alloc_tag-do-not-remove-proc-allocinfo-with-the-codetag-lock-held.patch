@@ -1,0 +1,102 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: alloc_tag: do not remove /proc/allocinfo with the codetag lock held
+Date: Sat, 12 Dec 2026 19:30:00 -0800
+
+If loading a module makes memory allocation profiling shut itself down,
+the module loader waits forever for a process reading /proc/allocinfo, and
+that reader waits for the module loader.  Root can hit this, as the file
+is mode 0400.  The failed load and every later module load or unload then
+hang.  The shutdown happens when a module's tags need an alignment
+alloc_tag cannot index, when there are too many tags for the page flag
+bits, or when memory for the tags cannot be populated.
+
+load_module() runs with the codetag mod_lock held for write, and its
+failure paths call shutdown_mem_profiling(true), which calls
+remove_proc_entry().  That waits for every process still inside the file's
+handlers:
+
+  CPU0 (insmod)                       CPU1 (cat /proc/allocinfo)
+  codetag_module_init()
+    down_write(&cttype->mod_lock)
+                                      proc_reg_read_iter()
+                                        seq_read_iter()
+                                          allocinfo_start()
+                                            down_read(&mod_lock) [blocks]
+    load_module()
+      reserve_module_tags()
+        shutdown_mem_profiling(true)
+          remove_proc_entry() [waits for CPU1]
+
+Do the removal from a work item, so that it runs after the module loader
+has dropped the lock.  The static key is still disabled at once, and
+mem_profiling_support is still cleared at once, so a second shutdown
+queues nothing.
+
+Fixes: 4835f747d3ed ("alloc_tag: support for page allocation tag compression")
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Suren Baghdasaryan <surenb@google.com>
+Cc: Hao Ge <hao.ge@linux.dev>
+---
+Found by reading mm/alloc_tag.c, not by running it.  Nothing was built or
+run.  The patch was only checked to apply to mm-new 1bfff9916632 with
+patch -p1 -F0.  I found no earlier report or fix on lore.
+
+FOR THE TESTING CHAT
+
+Reproduce the hang on mm-new, then show it gone with this patch.  To
+reach the window, a test patch can delay codetag_module_init() after
+down_write() for a few seconds and fail one of the three paths above
+for a test module (an alignment alloc_tag cannot index is the easiest).
+Start a cat of /proc/allocinfo during the delay.
+
+Measure: whether the module load returns, and whether /proc/allocinfo
+is gone afterwards.  Expect mm-new to hang (hung task warning from the
+insmod after 120 seconds) and this patch to return the load error at
+once, with the file removed a moment later.  Controls: the same failing
+load without a concurrent reader, on both kernels, which must return an
+error either way; and a module that loads fine with the reader running,
+which must leave /proc/allocinfo in place.  Also load and unload an
+ordinary module with the reader running to check nothing else changed.
+
+ mm/alloc_tag.c |   15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+--- a/mm/alloc_tag.c~alloc_tag-do-not-remove-proc-allocinfo-with-the-codetag-lock-held
++++ a/mm/alloc_tag.c
+@@ -18,6 +18,7 @@
+ #include <linux/string_choices.h>
+ #include <linux/string_helpers.h>
+ #include <linux/vmalloc.h>
++#include <linux/workqueue.h>
+ #include <linux/kmemleak.h>
+ #include <uapi/linux/alloc_tag.h>
+ 
+@@ -793,6 +794,18 @@ void pgalloc_tag_swap(struct folio *new,
+ 	put_page_tag_ref(handle_new);
+ }
+ 
++/*
++ * remove_proc_entry() waits for readers of the file, and a reader can be
++ * waiting for the codetag lock which the caller of shutdown_mem_profiling()
++ * may hold.
++ */
++static void remove_allocinfo_file(struct work_struct *work)
++{
++	remove_proc_entry(ALLOCINFO_FILE_NAME, NULL);
++}
++
++static DECLARE_WORK(remove_allocinfo_work, remove_allocinfo_file);
++
+ static void shutdown_mem_profiling(bool remove_file)
+ {
+ 	if (mem_alloc_profiling_enabled())
+@@ -802,7 +815,7 @@ static void shutdown_mem_profiling(bool
+ 		return;
+ 
+ 	if (remove_file)
+-		remove_proc_entry(ALLOCINFO_FILE_NAME, NULL);
++		schedule_work(&remove_allocinfo_work);
+ 	mem_profiling_support = false;
+ }
+ 
+_
