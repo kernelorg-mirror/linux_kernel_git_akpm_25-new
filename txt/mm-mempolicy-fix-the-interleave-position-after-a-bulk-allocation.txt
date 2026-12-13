@@ -1,14 +1,14 @@
 From: Andrew Morton <akpm@linux-foundation.org>
-Subject: mm/mempolicy: fix the interleave position after a bulk allocation
+Subject: mm/mempolicy: fix MPOL_INTERLEAVE placement of vmalloc() pages
 Date: Sat, 12 Dec 2026 14:25:00 -0800
 
-A task with an MPOL_INTERLEAVE policy gets its vmalloc() memory spread
-unevenly over the nodes.  vmalloc() takes order-0 pages from
-alloc_pages_bulk_interleave(), up to 100 at a time.  With eight nodes,
-every 100-page request gives 13 pages to the same four nodes and 12 to
-the other four.  With 64 nodes, 36 of them get two pages and the rest get
-one.  A request for fewer pages than there are nodes uses the same nodes
-each time, so a run of one-page vmalloc()s lands on one node.
+A task with an MPOL_INTERLEAVE policy does not get its vmalloc() pages
+interleaved.  A run of one-page vmalloc() calls puts nearly every page on
+the same node as the one before: in a test of 1000 calls on four nodes,
+962 of the 999 consecutive pairs were on the same node.  For a larger
+request, every node gets nr_pages / nodes pages and the nr_pages % nodes
+left over go one each to the nodes after il_prev, which are the same nodes
+every time.
 
 Since commit a06157804399 ("mm/vmalloc: request large order pages from
 buddy allocator") this is only the pages which vmalloc() could not get as
@@ -16,9 +16,9 @@ part of a larger block.  Before that it was all of them.
 
 alloc_pages_bulk_interleave() calls interleave_nodes() once for each node
 of the policy, whatever the number of pages, so current->il_prev ends up
-where it started.  The pages left over after the even split go to the
-nodes which follow il_prev, and they go there again in the next request.
-Only an allocation elsewhere which moves il_prev changes that.
+where it started.  The nr_pages % nodes left-over pages go to the nodes
+which follow il_prev and they go there again in the next request.  Only an
+allocation elsewhere which moves il_prev changes that.
 
 Step il_prev on past the nodes which got one of the left-over pages.  That
 is where nr_pages single allocations would have left it, and it is what
@@ -32,21 +32,40 @@ Cc: Joshua Hahn <joshua.hahnjy@gmail.com>
 Cc: Rakie Kim <rakie.kim@sk.com>
 Cc: Ying Huang <ying.huang@linux.alibaba.com>
 Cc: Uladzislau Rezki <urezki@gmail.com>
+Cc: Vishal Moola (Oracle) <vishal.moola@gmail.com>
 ---
-Found by reading mm-new 1bfff9916632.  Not built, not run.  Checked only
-that the patch applies there with no fuzz.
+Found by reading the code.  Nothing like it found on lore.
 
-Nothing like it found on lore, in the 25-new queue or in mm/core.git
-for-next.
+Testing (x86_64 KVM guest, 4 nodes, KASAN, with and without this
+patch):
 
-FOR THE TESTING CHAT
+A test module did 1000 one-page vmalloc() calls from a task with
+MPOL_INTERLEAVE over all four nodes and recorded each page's node.
 
-Four-node guest.  From a task which has called
-set_mempolicy(MPOL_INTERLEAVE) for all four nodes, do 1000 vmalloc() calls
-of one page each (a small test module will do), keep the areas and log
-page_to_nid() of each area's page in the order they were allocated.
+                                   without patch      with patch
+  page on the same node as the
+  previous one                         962                0
+  page on the next node                 37              962
+  page two nodes on                      0               37
+  pages per node                 186/245/310/259    248 to 252
 
-Control is the unpatched kernel: nearly every area is on the same node as
-the one before it.  Patched: nearly every area is on the node after the
-previous one's, and each node has about 250.  Flag any change in the time
-the 1000 calls take.
+The task's own slab and page table allocations also step il_prev, which
+accounts for the remainder.  The 1000 calls took 28.3ms without the
+patch and 28.6ms with it (medians of 5 runs, ranges 27.7-29.0 and
+27.3-30.1).
+
+Bulk requests of 5, 101 and 102 pages on four nodes, and of 100 pages on
+eight: without the patch il_prev ends each request where it started,
+with it nr_pages % nodes further on (140 to 190 of 200 calls each; the
+task's other allocations moved il_prev in the rest).  Requests of 1 to 9
+pages, a policy of nodes 1 and 3, a single-node policy and a policy
+change between calls all behave as expected.  Weighted interleave is
+unchanged.
+
+A bulk allocation made to fail with fail_page_alloc falls back to single
+allocations and later calls interleave normally.  50 seconds of
+vmalloc() loops while the task's cpuset mems were rewritten 1254 times
+gave no warnings, and every page and il_prev value was on an allowed
+node.
+
+Not tested: more than 8 nodes.
