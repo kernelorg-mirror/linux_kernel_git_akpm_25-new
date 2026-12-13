@@ -1,0 +1,167 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: kernfs: shrink struct kernfs_node to 128 bytes
+Date: Sat, 12 Dec 2026 22:00:00 -0800
+
+Every sysfs and cgroup file and directory has a struct kernfs_node, so
+machines with many devices or cgroups have hundreds of thousands of them. 
+On 64-bit the node is 136 bytes, so kernfs_node_cache fits 30 to a 4K
+page.  At 128 bytes it fits 32, which saves about 8MB per million nodes.
+
+Two members of the union can go without new cost:
+
+- kernfs_elem_dir.rev is bumped only inside the write sections of
+  kernfs_elem_dir.seq, and nothing else writes seq, so seq's sequence
+  changes exactly when rev does.  Negative dentry revalidation can record
+  and compare that instead.  A reader which lands in a write section sees
+  an odd value and treats the directory as changed.
+
+- kernfs_elem_attr.notify_next is used only while kernfs_notify() holds a
+  reference on the node, and the rcu_head only after the last reference
+  is dropped.  Overlay the two.
+
+Both union members drop from 32 to 24 bytes.
+
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Greg Kroah-Hartman <gregkh@linuxfoundation.org>
+Cc: Tejun Heo <tj@kernel.org>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+---
+Applies on top of the queue's kernfs block, after
+fs-share-the-dac-override-checks-of-generic_permission-and-generic_mode_permission.patch.
+It needs kernfs-add-a-sequence-count-to-directories.patch, which adds
+kernfs_elem_dir.seq.
+
+Sizes from a sizeof probe on x86_64 defconfig: struct kernfs_node 136 ->
+128, kernfs_elem_dir and kernfs_elem_attr 32 -> 24.  fs/kernfs/ compiles.
+Not booted or run.
+
+The rcu_head cannot overlay anything else: the RCU path walk and the
+lockless directory listing read rb, name, hash, ns, flags, mode, iattr
+and the dir members of nodes which are being freed, and kernfs_free_rcu()
+reads name and iattr.
+
+Earlier work on the same struct, Tejun's 2024 rearrangement:
+https://lore.kernel.org/20240109214828.252092-3-tj@kernel.org
+
+ fs/kernfs/dir.c             |    2 --
+ fs/kernfs/file.c            |    8 ++++----
+ fs/kernfs/kernfs-internal.h |   10 ++--------
+ include/linux/kernfs.h      |   18 ++++++++++--------
+ 4 files changed, 16 insertions(+), 22 deletions(-)
+
+--- a/fs/kernfs/dir.c~kernfs-shrink-struct-kernfs_node-to-128-bytes
++++ a/fs/kernfs/dir.c
+@@ -417,7 +417,6 @@ static int kernfs_link_sibling(struct ke
+ 	/* successfully added, account subdir number */
+ 	if (kernfs_type(kn) == KERNFS_DIR)
+ 		WRITE_ONCE(kn_parent->dir.subdirs, kn_parent->dir.subdirs + 1);
+-	kernfs_inc_rev(kn_parent);
+ 	kernfs_dir_write_end(kn_parent);
+ 
+ 	return 0;
+@@ -449,7 +448,6 @@ static bool kernfs_unlink_sibling(struct
+ 	kernfs_dir_write_begin(kn_parent);
+ 	if (kernfs_type(kn) == KERNFS_DIR)
+ 		WRITE_ONCE(kn_parent->dir.subdirs, kn_parent->dir.subdirs - 1);
+-	kernfs_inc_rev(kn_parent);
+ 
+ 	rb_erase(&kn->rb, &kn_parent->dir.children);
+ 	RB_CLEAR_NODE(&kn->rb);
+--- a/fs/kernfs/file.c~kernfs-shrink-struct-kernfs_node-to-128-bytes
++++ a/fs/kernfs/file.c
+@@ -946,8 +946,8 @@ repeat:
+ 		spin_unlock_irq(&kernfs_notify_lock);
+ 		return;
+ 	}
+-	kernfs_notify_list = kn->attr.notify_next;
+-	kn->attr.notify_next = NULL;
++	kernfs_notify_list = kn->notify_next;
++	kn->notify_next = NULL;
+ 	spin_unlock_irq(&kernfs_notify_lock);
+ 
+ 	root = kernfs_root(kn);
+@@ -1030,9 +1030,9 @@ void kernfs_notify(struct kernfs_node *k
+ 
+ 	/* schedule work to kick fsnotify */
+ 	spin_lock_irqsave(&kernfs_notify_lock, flags);
+-	if (!kn->attr.notify_next) {
++	if (!kn->notify_next) {
+ 		kernfs_get(kn);
+-		kn->attr.notify_next = kernfs_notify_list;
++		kn->notify_next = kernfs_notify_list;
+ 		kernfs_notify_list = kn;
+ 		schedule_work(&kernfs_notify_work);
+ 	}
+--- a/fs/kernfs/kernfs-internal.h~kernfs-shrink-struct-kernfs_node-to-128-bytes
++++ a/fs/kernfs/kernfs-internal.h
+@@ -169,19 +169,13 @@ static inline struct kernfs_node *kernfs
+ static inline void kernfs_set_rev(struct kernfs_node *parent,
+ 				  struct dentry *dentry)
+ {
+-	WRITE_ONCE(dentry->d_time, READ_ONCE(parent->dir.rev));
+-}
+-
+-static inline void kernfs_inc_rev(struct kernfs_node *parent)
+-{
+-	lockdep_assert_held_write(&parent->dir.root->kernfs_rwsem);
+-	WRITE_ONCE(parent->dir.rev, parent->dir.rev + 1);
++	WRITE_ONCE(dentry->d_time, raw_read_seqcount(&parent->dir.seq));
+ }
+ 
+ static inline bool kernfs_dir_changed(struct kernfs_node *parent,
+ 				      struct dentry *dentry)
+ {
+-	return READ_ONCE(parent->dir.rev) != READ_ONCE(dentry->d_time);
++	return raw_read_seqcount(&parent->dir.seq) != READ_ONCE(dentry->d_time);
+ }
+ 
+ static inline void kernfs_init_dir(struct kernfs_node *kn,
+--- a/include/linux/kernfs.h~kernfs-shrink-struct-kernfs_node-to-128-bytes
++++ a/include/linux/kernfs.h
+@@ -165,7 +165,8 @@ struct kernfs_elem_dir {
+ 	/*
+ 	 * Changes to @children are made with kernfs_rwsem held for writing
+ 	 * and inside a write section of @seq, so that readers without the
+-	 * lock can walk @children under RCU and retry if it changed.
++	 * lock can walk @children under RCU and retry if it changed.  Negative
++	 * dentries record it too, to see whether @children changed.
+ 	 */
+ 	seqcount_t		seq;
+ 	/* children rbtree starts here and goes through kn->rb */
+@@ -176,11 +177,6 @@ struct kernfs_elem_dir {
+ 	 * better directly in kernfs_node but is here to save space.
+ 	 */
+ 	struct kernfs_root	*root;
+-	/*
+-	 * Monotonic revision counter, used to identify if a directory
+-	 * node has changed during negative dentry revalidation.
+-	 */
+-	unsigned long		rev;
+ };
+ 
+ struct kernfs_elem_symlink {
+@@ -191,7 +187,6 @@ struct kernfs_elem_attr {
+ 	const struct kernfs_ops	*ops;
+ 	struct kernfs_open_node __rcu	*open;
+ 	loff_t			size;
+-	struct kernfs_node	*notify_next;	/* for kernfs_notify() */
+ };
+ 
+ /*
+@@ -240,7 +235,14 @@ struct kernfs_node {
+ 	void			*priv;
+ 	struct kernfs_iattrs	*iattr;
+ 
+-	struct rcu_head		rcu;
++	/*
++	 * kernfs_notify() uses @notify_next only while holding a reference,
++	 * and @rcu is used only after the last reference is dropped.
++	 */
++	union {
++		struct kernfs_node	*notify_next;
++		struct rcu_head		rcu;
++	};
+ };
+ 
+ /*
+_
