@@ -27,18 +27,19 @@ sem_requeue_all() cannot see it.  Check again once the lock is held, as
 commit 3c19a3c827f1 ("ipc/msg: serialize receive permission checks with
 IPC_SET") does for msgrcv().
 
+[akpm@linux-foundation.org: share the wakeup loops of IPC_SET and IPC_RMID]
 Signed-off-by: Sanghyun Park <z2ad0nam@gmail.com>
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
 Cc: Davidlohr Bueso <dave@stgolabs.net>
 Cc: Hyunho Song <songhh06101@gmail.com>
 Cc: Manfred Spraul <manfred@colorfullife.com>
 
- ipc/sem.c |   62 ++++++++++++++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 62 insertions(+)
+ ipc/sem.c |   92 +++++++++++++++++++++++++++++++++++++++-------------
+ 1 file changed, 70 insertions(+), 22 deletions(-)
 
 --- a/ipc/sem.c~ipc-sem-recheck-access-of-sleeping-semops-after-ipc_set
 +++ a/ipc/sem.c
-@@ -823,6 +823,47 @@ static void unlink_queue(struct sem_arra
+@@ -823,6 +823,52 @@ static void unlink_queue(struct sem_arra
  		sma->complex_count--;
  }
  
@@ -49,36 +50,41 @@ Cc: Manfred Spraul <manfred@colorfullife.com>
 + */
 +#define SEM_QUEUE_RETRY		1
 +
-+/*
-+ * IPC_SET may have revoked the access of tasks sleeping in semtimedop().
-+ * Take every pending operation off the queues and let its task retry from
-+ * the permission check, so that an operation is not performed later on
-+ * behalf of a task that may no longer alter or read the array. IPC_SET
-+ * does the same for msgrcv() waiters.
++/**
++ * wake_all_pending - take every sleeping operation off the queues
++ * @sma: semaphore array, with the global lock held
++ * @status: what the woken semtimedop() calls see
++ * @wake_q: wake queue to add the tasks to
++ *
++ * IPC_RMID passes -EIDRM. IPC_SET passes SEM_QUEUE_RETRY, because it may
++ * have revoked a sleeper's access: the task then starts over from the
++ * permission check rather than having its operation performed later.
++ * IPC_SET does the same for msgrcv() waiters.
 + */
-+static void sem_requeue_all(struct sem_array *sma, struct wake_q_head *wake_q)
++static void wake_all_pending(struct sem_array *sma, int status,
++			     struct wake_q_head *wake_q)
 +{
 +	struct sem_queue *q, *tq;
 +	int i;
 +
 +	list_for_each_entry_safe(q, tq, &sma->pending_const, list) {
 +		unlink_queue(sma, q);
-+		wake_up_sem_queue_prepare(q, SEM_QUEUE_RETRY, wake_q);
++		wake_up_sem_queue_prepare(q, status, wake_q);
 +	}
 +	list_for_each_entry_safe(q, tq, &sma->pending_alter, list) {
 +		unlink_queue(sma, q);
-+		wake_up_sem_queue_prepare(q, SEM_QUEUE_RETRY, wake_q);
++		wake_up_sem_queue_prepare(q, status, wake_q);
 +	}
 +	for (i = 0; i < sma->sem_nsems; i++) {
 +		struct sem *sem = &sma->sems[i];
 +
 +		list_for_each_entry_safe(q, tq, &sem->pending_const, list) {
 +			unlink_queue(sma, q);
-+			wake_up_sem_queue_prepare(q, SEM_QUEUE_RETRY, wake_q);
++			wake_up_sem_queue_prepare(q, status, wake_q);
 +		}
 +		list_for_each_entry_safe(q, tq, &sem->pending_alter, list) {
 +			unlink_queue(sma, q);
-+			wake_up_sem_queue_prepare(q, SEM_QUEUE_RETRY, wake_q);
++			wake_up_sem_queue_prepare(q, status, wake_q);
 +		}
 +	}
 +}
@@ -86,7 +92,46 @@ Cc: Manfred Spraul <manfred@colorfullife.com>
  /** check_restart(sma, q)
   * @sma: semaphore array
   * @q: the operation that just completed
-@@ -1622,6 +1663,7 @@ static int semctl_down(struct ipc_namesp
+@@ -1163,7 +1209,6 @@ static int count_semcnt(struct sem_array
+ static void freeary(struct ipc_namespace *ns, struct kern_ipc_perm *ipcp)
+ {
+ 	struct sem_undo *un, *tu;
+-	struct sem_queue *q, *tq;
+ 	struct sem_array *sma = container_of(ipcp, struct sem_array, sem_perm);
+ 	int i;
+ 	DEFINE_WAKE_Q(wake_q);
+@@ -1180,27 +1225,9 @@ static void freeary(struct ipc_namespace
+ 	}
+ 
+ 	/* Wake up all pending processes and let them fail with EIDRM. */
+-	list_for_each_entry_safe(q, tq, &sma->pending_const, list) {
+-		unlink_queue(sma, q);
+-		wake_up_sem_queue_prepare(q, -EIDRM, &wake_q);
+-	}
+-
+-	list_for_each_entry_safe(q, tq, &sma->pending_alter, list) {
+-		unlink_queue(sma, q);
+-		wake_up_sem_queue_prepare(q, -EIDRM, &wake_q);
+-	}
+-	for (i = 0; i < sma->sem_nsems; i++) {
+-		struct sem *sem = &sma->sems[i];
+-		list_for_each_entry_safe(q, tq, &sem->pending_const, list) {
+-			unlink_queue(sma, q);
+-			wake_up_sem_queue_prepare(q, -EIDRM, &wake_q);
+-		}
+-		list_for_each_entry_safe(q, tq, &sem->pending_alter, list) {
+-			unlink_queue(sma, q);
+-			wake_up_sem_queue_prepare(q, -EIDRM, &wake_q);
+-		}
+-		ipc_update_pid(&sem->sempid, NULL);
+-	}
++	wake_all_pending(sma, -EIDRM, &wake_q);
++	for (i = 0; i < sma->sem_nsems; i++)
++		ipc_update_pid(&sma->sems[i].sempid, NULL);
+ 
+ 	/* Remove the semaphore set from the IDR */
+ 	sem_rmid(ns, sma);
+@@ -1622,6 +1649,7 @@ static int semctl_down(struct ipc_namesp
  	struct sem_array *sma;
  	int err;
  	struct kern_ipc_perm *ipcp;
@@ -94,15 +139,15 @@ Cc: Manfred Spraul <manfred@colorfullife.com>
  
  	down_write(&sem_ids(ns).rwsem);
  	rcu_read_lock();
-@@ -1651,6 +1693,7 @@ static int semctl_down(struct ipc_namesp
+@@ -1651,6 +1679,7 @@ static int semctl_down(struct ipc_namesp
  		if (err)
  			goto out_unlock0;
  		sma->sem_ctime = ktime_get_real_seconds();
-+		sem_requeue_all(sma, &wake_q);
++		wake_all_pending(sma, SEM_QUEUE_RETRY, &wake_q);
  		break;
  	default:
  		err = -EINVAL;
-@@ -1663,6 +1706,7 @@ out_unlock1:
+@@ -1663,6 +1692,7 @@ out_unlock1:
  	rcu_read_unlock();
  out_up:
  	up_write(&sem_ids(ns).rwsem);
@@ -110,7 +155,7 @@ Cc: Manfred Spraul <manfred@colorfullife.com>
  	return err;
  }
  
-@@ -2050,6 +2094,7 @@ long __do_semtimedop(int semid, struct s
+@@ -2050,6 +2080,7 @@ long __do_semtimedop(int semid, struct s
  		}
  	}
  
@@ -118,7 +163,7 @@ Cc: Manfred Spraul <manfred@colorfullife.com>
  	if (undos) {
  		/* On success, find_alloc_undo takes the rcu_read_lock */
  		un = find_alloc_undo(ns, semid);
-@@ -2109,6 +2154,16 @@ long __do_semtimedop(int semid, struct s
+@@ -2109,6 +2140,16 @@ long __do_semtimedop(int semid, struct s
  	if (un && un->semid == -1)
  		goto out_unlock;
  
@@ -126,7 +171,7 @@ Cc: Manfred Spraul <manfred@colorfullife.com>
 +	 * IPC_SET may have revoked our access after the check above. It
 +	 * holds the global lock, so checking again here serializes with it:
 +	 * either we see the new permissions, or our operation is queued
-+	 * before IPC_SET runs and sem_requeue_all() makes us retry.
++	 * before IPC_SET runs and wake_all_pending() makes us retry.
 +	 */
 +	error = -EACCES;
 +	if (ipcperms(ns, &sma->sem_perm, alter ? S_IWUGO : S_IRUGO))
@@ -135,7 +180,7 @@ Cc: Manfred Spraul <manfred@colorfullife.com>
  	queue.sops = sops;
  	queue.nsops = nsops;
  	queue.undo = un;
-@@ -2201,6 +2256,8 @@ long __do_semtimedop(int semid, struct s
+@@ -2201,6 +2242,8 @@ long __do_semtimedop(int semid, struct s
  			/* see SEM_BARRIER_2 for purpose/pairing */
  			smp_acquire__after_ctrl_dep();
  			rcu_read_unlock();
@@ -144,7 +189,7 @@ Cc: Manfred Spraul <manfred@colorfullife.com>
  			goto out;
  		}
  
-@@ -2218,6 +2275,11 @@ long __do_semtimedop(int semid, struct s
+@@ -2218,6 +2261,11 @@ long __do_semtimedop(int semid, struct s
  		 * If queue.status != -EINTR we are woken up by another process.
  		 * Leave without unlink_queue(), but with sem_unlock().
  		 */
