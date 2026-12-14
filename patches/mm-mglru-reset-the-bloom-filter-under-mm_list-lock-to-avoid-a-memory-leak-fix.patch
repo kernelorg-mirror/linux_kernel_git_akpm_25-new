@@ -1,0 +1,75 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: mm/mglru: allocate the Bloom filter outside mm_list->lock
+Date: Mon, 14 Dec 2026 01:20:00 -0800
+
+Allocating the Bloom filter with mm_list->lock held can deadlock on
+PREEMPT_RT.  bitmap_zalloc() enters the page allocator slowpath, where
+read_mems_allowed_begin() takes task->alloc_lock if a writer is in
+progress.  lru_gen_migrate_mm() runs with alloc_lock held and takes
+mm_list->lock through lru_gen_del_mm(), so the two locks are taken in both
+orders.
+
+Reset the filter after dropping mm_list->lock again, as before.  Close the
+race which leaks the filter with cmpxchg(): the walker that loses frees
+its own allocation.
+
+Link: https://lore.kernel.org/CAMgjq7DztGp0Byvm_Ri8U5OkE6VaRxyx_V3A1agjQt30NzBj-A@mail.gmail.com
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Suggested-by: Kairui Song <kasong@tencent.com>
+Cc: Chris Mason <mason@kernel.org>
+Cc: Barry Song <baohua@kernel.org>
+---
+This folds into:
+mm-mglru-reset-the-bloom-filter-under-mm_list-lock-to-avoid-a-memory-leak.patch
+Its title no longer describes it, as nothing is reset under mm_list->lock
+any more.  Something like "mm/mglru: fix a Bloom filter
+leak when walkers race" would fit.
+
+Not built and not run.  It was only checked to apply on top of that
+patch with git apply --check.
+
+FOR THE TESTING CHAT
+
+Check the deadlock is gone and the leak is still fixed.  Build a
+PREEMPT_RT kernel with CONFIG_PROVE_LOCKING and MGLRU enabled.  Run
+reclaim walkers (memory.reclaim in several memcgs) while tasks migrate
+between memcgs and fork and exit, so lru_gen_migrate_mm() and
+lru_gen_del_mm() run against iterate_mm_list().
+
+Measure: lockdep splats and hung tasks, and the number of 4 KiB Bloom
+filters kmemleak reports after the run.  Control: the same run with
+mm-mglru-reset-the-bloom-filter-under-mm_list-lock-to-avoid-a-memory-leak.patch
+alone, which should show the alloc_lock and mm_list->lock inversion, and
+a kernel without it, which should leak filters.
+
+ mm/vmscan.c |    8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+--- a/mm/vmscan.c~mm-mglru-reset-the-bloom-filter-under-mm_list-lock-to-avoid-a-memory-leak-fix
++++ a/mm/vmscan.c
+@@ -3178,7 +3178,9 @@ static void reset_bloom_filter(struct lr
+ 
+ 	filter = bitmap_zalloc(BIT(BLOOM_FILTER_SHIFT),
+ 			       __GFP_HIGH | __GFP_NOMEMALLOC | __GFP_NOWARN);
+-	WRITE_ONCE(mm_state->filters[gen], filter);
++	/* Another walker may have installed a filter meanwhile. */
++	if (cmpxchg(&mm_state->filters[gen], NULL, filter))
++		bitmap_free(filter);
+ }
+ 
+ /******************************************************************************
+@@ -3418,11 +3420,11 @@ done:
+ 	if (*iter || last)
+ 		reset_mm_stats(walk, last);
+ 
++	spin_unlock(&mm_list->lock);
++
+ 	if (mm && first)
+ 		reset_bloom_filter(mm_state, walk->seq + 1);
+ 
+-	spin_unlock(&mm_list->lock);
+-
+ 	if (*iter)
+ 		mmdrop(*iter);
+ 
+_
