@@ -1,0 +1,106 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: radix tree test suite: check that XArray nodes are unlinked before they are freed
+Date: Sun, 13 Dec 2026 17:36:23 -0800
+
+Check that xas_delete_node() removes a node from its parent's slot, or
+from xa_head, before it passes the node to call_rcu().  Otherwise an RCU
+walker which starts after the grace period has begun can still reach the
+node and use it after it has been freed.
+
+The check is in the userspace build only: xarray-shared.c wraps the
+call_rcu() in lib/xarray.c and counts nodes which are still reachable from
+the array under test when they are queued.  Erasing the only entry of a
+two-level array frees a leaf node and then the root node.
+
+This test fails until "xarray: clear the parent slot before freeing the
+node" is applied: both nodes are still linked when they are queued.
+
+Link: https://lore.kernel.org/20261212150802.177832-1-malhyuk97@gmail.com
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Matthew Wilcox <willy@infradead.org>
+Cc: JongHyuk Kim(MalHyuk) <malhyuk97@gmail.com>
+---
+Tested with tools/testing/radix-tree's xarray program: without the fix
+check_free_unlinked() sees two linked frees and fails, with only the
+leaf or only the root half of the fix it sees one, and with the fix it
+sees none and the whole suite passes (about 12 seconds).
+
+ tools/testing/radix-tree/xarray.c    |   17 ++++++++++++++++
+ tools/testing/shared/xarray-shared.c |   26 +++++++++++++++++++++++++
+ tools/testing/shared/xarray-shared.h |    4 +++
+ 3 files changed, 47 insertions(+)
+
+--- a/tools/testing/radix-tree/xarray.c~radix-tree-test-suite-check-that-xarray-nodes-are-unlinked-before-they-are-freed
++++ a/tools/testing/radix-tree/xarray.c
+@@ -10,8 +10,25 @@
+ #undef XA_DEBUG
+ #include "../../../lib/test_xarray.c"
+ 
++/*
++ * Erasing the only entry frees a leaf node and then the root node; both
++ * must be unlinked before they are freed.
++ */
++static void check_free_unlinked(void)
++{
++	DEFINE_XARRAY(xa);
++
++	xa_store(&xa, XA_CHUNK_SIZE, xa_mk_value(0), GFP_KERNEL);
++	xa_linked_frees = 0;
++	xa_check_unlinked = &xa;
++	xa_erase(&xa, XA_CHUNK_SIZE);
++	xa_check_unlinked = NULL;
++	XA_BUG_ON(&xa, xa_linked_frees);
++}
++
+ void xarray_tests(void)
+ {
++	check_free_unlinked();
+ 	xarray_checks();
+ 	xarray_exit();
+ }
+--- a/tools/testing/shared/xarray-shared.c~radix-tree-test-suite-check-that-xarray-nodes-are-unlinked-before-they-are-freed
++++ a/tools/testing/shared/xarray-shared.c
+@@ -1,5 +1,31 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "xarray-shared.h"
++#include <linux/radix-tree.h>
++
++struct xarray *xa_check_unlinked;
++unsigned int xa_linked_frees;
++
++/*
++ * An RCU walker which starts after the grace period has begun can still
++ * find a node which is reachable from xa_head, so count those.
++ */
++static void xa_check_call_rcu(struct rcu_head *head,
++		void (*func)(struct rcu_head *head))
++{
++	struct xa_node *node = container_of(head, struct xa_node, rcu_head);
++	struct xa_node *parent;
++
++	while (xa_check_unlinked && (parent = node->parent) &&
++	       parent->slots[node->offset] == xa_mk_node(node))
++		node = parent;
++	if (xa_check_unlinked && !node->parent &&
++	    xa_check_unlinked->xa_head == xa_mk_node(node))
++		xa_linked_frees++;
++	trace_call_rcu(head, func);
++}
++
++#undef call_rcu
++#define call_rcu(x, y) xa_check_call_rcu(x, y)
+ 
+ #include "../../../lib/xarray.c"
+--- a/tools/testing/shared/xarray-shared.h~radix-tree-test-suite-check-that-xarray-nodes-are-unlinked-before-they-are-freed
++++ a/tools/testing/shared/xarray-shared.h
+@@ -5,4 +5,8 @@
+ #define XA_DEBUG
+ #include "shared.h"
+ 
++struct xarray;
++extern struct xarray *xa_check_unlinked;
++extern unsigned int xa_linked_frees;
++
+ #endif /* __XARRAY_SHARED_H__ */
+_

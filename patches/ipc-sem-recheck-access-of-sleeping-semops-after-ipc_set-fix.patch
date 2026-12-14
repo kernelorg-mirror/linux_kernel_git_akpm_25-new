@@ -1,0 +1,160 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: ipc/sem: share the wakeup loops of IPC_SET and IPC_RMID
+Date: Sun, 13 Dec 2026 17:11:56 -0800
+
+sem_requeue_all() is a copy of the four wakeup loops in freeary() with a
+different status.  Give it a status argument, rename it to
+wake_all_pending() and use it for both IPC_SET and IPC_RMID.
+
+No functional change intended.
+
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Davidlohr Bueso <dave@stgolabs.net>
+Cc: Hyunho Song <songhh06101@gmail.com>
+Cc: Manfred Spraul <manfred@colorfullife.com>
+Cc: Sanghyun Park <z2ad0nam@gmail.com>
+---
+Applies on top of
+ipc-sem-recheck-access-of-sleeping-semops-after-ipc_set.patch.  freeary()
+now wakes all waiters first and then clears the sempids; both happen
+under the global lock, so the order makes no difference.  Not built or
+run; checked only that it applies with fuzz 0 and that checkpatch
+reports nothing but the missing Signed-off-by.
+
+FOR THE TESTING CHAT
+
+Kernels: the tree with both ipc/sem patches, and the tree popped to just
+below ipc-sem-recheck-access-of-sleeping-semops-after-ipc_set.patch as
+the control.  Correctness config (lockdep, KASAN).
+
+1. IPC_RMID: one task sleeps in semop() decrementing a semaphore at 0,
+   another removes the set with semctl(IPC_RMID).  Expect EIDRM in the
+   sleeper on both kernels.
+2. IPC_SET: a set of mode 0666 owned by user A; user B sleeps in semop()
+   decrementing a semaphore at 0; A sets the mode to 0600 with IPC_SET,
+   then increments the semaphore.  Expect B to get EACCES and the value
+   to stay 1 on the patched kernel; on the control B's decrement goes
+   through.
+3. As 2, but the semaphore starts at 1, B sleeps waiting for zero
+   (sem_op 0), A changes the mode from 0644 to 0600 and then sets the
+   semaphore to 0: EACCES patched, success on the control.
+4. LTP syscalls semctl*, semop*, semget* if installed: no new failures
+   compared with the control.
+Flag any lockdep or KASAN report, and any sleeper that does not wake.
+
+ ipc/sem.c |   56 +++++++++++++++++++---------------------------------
+ 1 file changed, 21 insertions(+), 35 deletions(-)
+
+--- a/ipc/sem.c~ipc-sem-recheck-access-of-sleeping-semops-after-ipc_set-fix
++++ a/ipc/sem.c
+@@ -830,36 +830,41 @@ static void unlink_queue(struct sem_arra
+  */
+ #define SEM_QUEUE_RETRY		1
+ 
+-/*
+- * IPC_SET may have revoked the access of tasks sleeping in semtimedop().
+- * Take every pending operation off the queues and let its task retry from
+- * the permission check, so that an operation is not performed later on
+- * behalf of a task that may no longer alter or read the array. IPC_SET
+- * does the same for msgrcv() waiters.
++/**
++ * wake_all_pending - take every sleeping operation off the queues
++ * @sma: semaphore array, with the global lock held
++ * @status: what the woken semtimedop() calls see
++ * @wake_q: wake queue to add the tasks to
++ *
++ * IPC_RMID passes -EIDRM. IPC_SET passes SEM_QUEUE_RETRY, because it may
++ * have revoked a sleeper's access: the task then starts over from the
++ * permission check rather than having its operation performed later.
++ * IPC_SET does the same for msgrcv() waiters.
+  */
+-static void sem_requeue_all(struct sem_array *sma, struct wake_q_head *wake_q)
++static void wake_all_pending(struct sem_array *sma, int status,
++			     struct wake_q_head *wake_q)
+ {
+ 	struct sem_queue *q, *tq;
+ 	int i;
+ 
+ 	list_for_each_entry_safe(q, tq, &sma->pending_const, list) {
+ 		unlink_queue(sma, q);
+-		wake_up_sem_queue_prepare(q, SEM_QUEUE_RETRY, wake_q);
++		wake_up_sem_queue_prepare(q, status, wake_q);
+ 	}
+ 	list_for_each_entry_safe(q, tq, &sma->pending_alter, list) {
+ 		unlink_queue(sma, q);
+-		wake_up_sem_queue_prepare(q, SEM_QUEUE_RETRY, wake_q);
++		wake_up_sem_queue_prepare(q, status, wake_q);
+ 	}
+ 	for (i = 0; i < sma->sem_nsems; i++) {
+ 		struct sem *sem = &sma->sems[i];
+ 
+ 		list_for_each_entry_safe(q, tq, &sem->pending_const, list) {
+ 			unlink_queue(sma, q);
+-			wake_up_sem_queue_prepare(q, SEM_QUEUE_RETRY, wake_q);
++			wake_up_sem_queue_prepare(q, status, wake_q);
+ 		}
+ 		list_for_each_entry_safe(q, tq, &sem->pending_alter, list) {
+ 			unlink_queue(sma, q);
+-			wake_up_sem_queue_prepare(q, SEM_QUEUE_RETRY, wake_q);
++			wake_up_sem_queue_prepare(q, status, wake_q);
+ 		}
+ 	}
+ }
+@@ -1204,7 +1209,6 @@ static int count_semcnt(struct sem_array
+ static void freeary(struct ipc_namespace *ns, struct kern_ipc_perm *ipcp)
+ {
+ 	struct sem_undo *un, *tu;
+-	struct sem_queue *q, *tq;
+ 	struct sem_array *sma = container_of(ipcp, struct sem_array, sem_perm);
+ 	int i;
+ 	DEFINE_WAKE_Q(wake_q);
+@@ -1221,27 +1225,9 @@ static void freeary(struct ipc_namespace
+ 	}
+ 
+ 	/* Wake up all pending processes and let them fail with EIDRM. */
+-	list_for_each_entry_safe(q, tq, &sma->pending_const, list) {
+-		unlink_queue(sma, q);
+-		wake_up_sem_queue_prepare(q, -EIDRM, &wake_q);
+-	}
+-
+-	list_for_each_entry_safe(q, tq, &sma->pending_alter, list) {
+-		unlink_queue(sma, q);
+-		wake_up_sem_queue_prepare(q, -EIDRM, &wake_q);
+-	}
+-	for (i = 0; i < sma->sem_nsems; i++) {
+-		struct sem *sem = &sma->sems[i];
+-		list_for_each_entry_safe(q, tq, &sem->pending_const, list) {
+-			unlink_queue(sma, q);
+-			wake_up_sem_queue_prepare(q, -EIDRM, &wake_q);
+-		}
+-		list_for_each_entry_safe(q, tq, &sem->pending_alter, list) {
+-			unlink_queue(sma, q);
+-			wake_up_sem_queue_prepare(q, -EIDRM, &wake_q);
+-		}
+-		ipc_update_pid(&sem->sempid, NULL);
+-	}
++	wake_all_pending(sma, -EIDRM, &wake_q);
++	for (i = 0; i < sma->sem_nsems; i++)
++		ipc_update_pid(&sma->sems[i].sempid, NULL);
+ 
+ 	/* Remove the semaphore set from the IDR */
+ 	sem_rmid(ns, sma);
+@@ -1693,7 +1679,7 @@ static int semctl_down(struct ipc_namesp
+ 		if (err)
+ 			goto out_unlock0;
+ 		sma->sem_ctime = ktime_get_real_seconds();
+-		sem_requeue_all(sma, &wake_q);
++		wake_all_pending(sma, SEM_QUEUE_RETRY, &wake_q);
+ 		break;
+ 	default:
+ 		err = -EINVAL;
+@@ -2158,7 +2144,7 @@ retry:
+ 	 * IPC_SET may have revoked our access after the check above. It
+ 	 * holds the global lock, so checking again here serializes with it:
+ 	 * either we see the new permissions, or our operation is queued
+-	 * before IPC_SET runs and sem_requeue_all() makes us retry.
++	 * before IPC_SET runs and wake_all_pending() makes us retry.
+ 	 */
+ 	error = -EACCES;
+ 	if (ipcperms(ns, &sma->sem_perm, alter ? S_IWUGO : S_IRUGO))
+_
