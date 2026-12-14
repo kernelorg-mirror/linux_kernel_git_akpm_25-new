@@ -1,0 +1,112 @@
+From: Chris Mason <mason@kernel.org>
+Subject: mm/mglru: reparent without aging the parent memcg
+Date: Mon, 14 Dec 2026 06:36:58 +0800
+
+With MGLRU, steady reclaim from a parent memcg can livelock the
+offlining of a child and stall other cgroup operations behind
+cgroup_mutex.
+
+Reparenting splices each list of the child onto the same gen of the
+parent, so the parent needs MAX_NR_GENS generations.
+memcg_reparent_objcgs() runs under cgroup_mutex, ages the parent before
+it takes the lru_locks, and starts over if the parent has fewer
+generations once they are held. Nothing bounds that, and the aging
+itself lets evict_folios() drop empty old generations again:
+
+    memcg_reparent_objcgs()             evict_folios()
+    =======================             ==============
+    retry:
+    max_lru_gen_memcg(parent)
+      nr_gens == MAX_NR_GENS
+                                        lruvec_lock_irq(parent)
+                                        try_to_inc_min_seq()
+                                          nr_gens < MAX_NR_GENS
+                                        lruvec_unlock_irq(parent)
+    reparent_locks()
+    recheck_lru_gen_max_memcg(parent)
+      fails
+    reparent_unlocks()
+    goto retry
+
+With commit 9436a736a148 ("mm: mglru: splice all generations when
+reparenting a memcg"), all generations are spliced regardless of
+min_seq and max_seq. In addition, lruvec_evictable_size() now accounts
+for all generations [1].
+
+There is therefore no need to force the parent to have MAX_NR_GENS
+generations before reparenting.
+
+Although some reparented folios may initially reside outside the
+parent's [min_seq, max_seq] range, they are still accounted for as
+evictable pages and will become eligible for reclaim as subsequent
+aging advances max_seq.
+
+Remove the forced aging and the associated retry loop. lru_gen_seq_show()
+may occasionally fail to reflect folios outside [min_seq, max_seq],
+but this is a pre-existing issue with reparenting. There is no need
+for debugfs to always reflect the instantaneous state of the LRU
+generations, as aging is inherently dynamic.
+
+Adjust lru_gen_imbalanced() to also account for folios reparented
+into generations beyond max_seq. This allows aging to correct the
+hotness of reparented folios when necessary and avoids potentially
+undercounting folios in the parent memcg after reparenting.
+
+With the help of ChatGPT, Barry developed a stress test [2] that creates a
+three-level memcg hierarchy (a -> b -> c).  Each memcg is populated with
+both anonymous and file-backed folios and is subject to a memory limit.
+
+~/reparent # ./reparent 10000
+MGLRU memcg reparent stress test
+Root: /sys/fs/cgroup/mglru-reparent-76
+Loops: 10000
+Anon per worker: 8 MB
+File per worker: 8 MB
+Memory limit per memcg: 10 MB
+
+Iteration 1:
+  a: current=10004 KB, swap=23744 KB, anon=832 KB, file=8208 KB
+  b: current=9640 KB, swap=15620 KB, anon=764 KB, file=8196 KB
+  c: current=9084 KB, swap=7700 KB, anon=492 KB, file=8192 KB
+  Reparenting c -> b ...
+  Reparenting b -> a ...
+  c -> b: 13.608 ms, b -> a: 4.758 ms, a -> root: 4.564 ms
+  pgscan_anon:  7059
+  pgscan_file:  8431
+  pgsteal_anon: 6052
+  pgsteal_file: 4475
+  Max latency: 13.608 / 4.758 / 4.564 ms
+...
+
+The test repeatedly exercises multi-level memcg reparenting under
+concurrent reclaim. No issues have been observed after running
+many iterations.
+
+Link: https://patch.msgid.link/20261213223658.36553-1-baohua@kernel.org
+Link: https://lore.kernel.org/linux-mm/20261129143759.96221-2-baohua@kernel.org/ [1]
+Link: https://github.com/21cnbao/mglru_testcases/blob/main/reparent.c [2]
+Fixes: f1cf8d2f36dc ("mm: memcontrol: eliminate the problem of dying memory cgroup for LRU folios")
+Signed-off-by: Chris Mason <mason@kernel.org>
+Signed-off-by: Barry Song (Xiaomi) <baohua@kernel.org>
+Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>
+Co-developed-by: Barry Song (Xiaomi) <baohua@kernel.org>
+Cc: Kairui Song <kasong@tencent.com>
+Cc: Axel Rasmussen <axelrasmussen@google.com>
+Cc: Baolin Wang <baolin.wang@linux.alibaba.com>
+Cc: Baoquan He <baoquan.he@linux.dev>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Harry Yoo <harry@kernel.org>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Michal Hocko <mhocko@suse.com>
+Cc: Michal Koutný <mkoutny@suse.com>
+Cc: Muchun Song <muchun.song@linux.dev>
+Cc: Qi Zheng <qi.zheng@linux.dev>
+Cc: Roman Gushchin <roman.gushchin@linux.dev>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Tejun Heo <tj@kernel.org>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Wei Xu <weixugc@google.com>
+Cc: Yuanchu Xie <yuanchu@google.com>
+Cc: Ridong Chen <ridong.chen@linux.dev>
+Cc: Kunwu Chan <kunwu.chan@gmail.com>
