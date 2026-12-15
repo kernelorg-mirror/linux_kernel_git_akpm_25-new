@@ -1,0 +1,94 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: bcache: fix use-after-free after a flash volume fails to start
+Date: Mon, 14 Dec 2026 20:55:20 -0800
+
+If add_disk() or kobject_add() fails in flash_dev_run(), the error path
+only drops the kobject, which frees the bcache_device.  By then
+bcache_device_attach() has stored it in c->devices[] and has taken a
+reference on c->caching.  So:
+
+- c->devices[] keeps a pointer to freed memory.  When the cache set is
+  stopped, __cache_set_unregister() calls bcache_device_stop() on it,
+  which sets a bit in the freed bcache_device and queues its closure.
+
+- If it was kobject_add() which failed, the disk has been added and its
+  disk->private_data points at the freed bcache_device.
+
+- The reference on c->caching, the gendisk, the bcache_device_idx number,
+  the biosets and the stripe arrays are never released.
+
+This needs add_disk() or kobject_add() to fail while a flash volume is
+created or while a cache set which has flash volumes is registered.
+That is rare, mostly for lack of memory, and nobody has reported it; it
+was found by reading the code.
+
+Stop the device with bcache_device_stop() instead, as register_bdev()
+does when it fails.  The disk might already be open, and the closure
+waits for that before flash_dev_free() runs.  flash_dev_flush() and
+flash_dev_free() now cope with a kobject or a disk which was not added.
+
+Fixes: cafe56359144 ("bcache: A block layer cache")
+Fixes: 2961c3bbcaec ("bcache: add error handling support for add_disk()")
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Coly Li <colyli@fygo.io>
+Cc: Kent Overstreet <kent.overstreet@linux.dev>
+Cc: Luis Chamberlain <mcgrof@kernel.org>
+---
+Not compiled or run.
+
+ drivers/md/bcache/super.c |   19 +++++++++++++++----
+ 1 file changed, 15 insertions(+), 4 deletions(-)
+
+--- a/drivers/md/bcache/super.c~bcache-fix-use-after-free-after-a-flash-volume-fails-to-start
++++ a/drivers/md/bcache/super.c
+@@ -1515,7 +1515,9 @@ static CLOSURE_CALLBACK(flash_dev_free)
+ 	mutex_lock(&bch_register_lock);
+ 	atomic_long_sub(bcache_dev_sectors_dirty(d),
+ 			&d->c->flash_dev_dirty_sectors);
+-	del_gendisk(d->disk);
++	/* add_disk() might have failed in flash_dev_run() */
++	if (disk_live(d->disk))
++		del_gendisk(d->disk);
+ 	bcache_device_free(d);
+ 	mutex_unlock(&bch_register_lock);
+ 	kobject_put(&d->kobj);
+@@ -1528,7 +1530,8 @@ static CLOSURE_CALLBACK(flash_dev_flush)
+ 	mutex_lock(&bch_register_lock);
+ 	bcache_device_unlink(d);
+ 	mutex_unlock(&bch_register_lock);
+-	kobject_del(&d->kobj);
++	if (d->kobj.state_in_sysfs)
++		kobject_del(&d->kobj);
+ 	continue_at(cl, flash_dev_free, system_percpu_wq);
+ }
+ 
+@@ -1553,11 +1556,11 @@ static int flash_dev_run(struct cache_se
+ 	bch_flash_dev_request_init(d);
+ 	err = add_disk(d->disk);
+ 	if (err)
+-		goto err;
++		goto err_stop;
+ 
+ 	err = kobject_add(&d->kobj, &disk_to_dev(d->disk)->kobj, "bcache");
+ 	if (err)
+-		goto err;
++		goto err_stop;
+ 
+ 	bcache_device_link(d, c, "volume");
+ 
+@@ -1568,6 +1571,14 @@ static int flash_dev_run(struct cache_se
+ 	}
+ 
+ 	return 0;
++err_stop:
++	/*
++	 * d is in c->devices[] and its disk might be open, so stop it the way
++	 * register_bdev() does.  Nothing was linked.
++	 */
++	set_bit(BCACHE_DEV_UNLINK_DONE, &d->flags);
++	bcache_device_stop(d);
++	return err;
+ err:
+ 	kobject_put(&d->kobj);
+ err_ret:
+_
