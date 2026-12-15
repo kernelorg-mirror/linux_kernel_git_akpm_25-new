@@ -1,6 +1,6 @@
 From: Andrew Morton <akpm@linux-foundation.org>
 Subject: mm-mincore-use-correct-swap-entry-for-large-swapped-out-shmem-folios-fix
-Date: Mon, 07 Dec 2026 16:20:00 -0800
+Date: Tue, 15 Dec 2026 10:55:00 -0800
 
 don't take the i_pages lock for each swapped-out page
 
@@ -11,7 +11,8 @@ every swapped-out page.  Sashiko asked about this [1].
 
 x86_64 KVM guest with 64 CPUs, a 128MB tmpfs file swapped out to zram,
 each process calls mincore() on the whole file through its own mapping.
-Medians of six runs, without this patch, with it, and with this fix:
+Medians of six runs, without this patch, with it, and with an earlier
+version of this fix which lacked the split check described below:
 
                                  without      with     fixed
   huge=never
@@ -28,25 +29,39 @@ folio, xas_get_order() takes the folio's sibling slots for the swap
 entry's and we would return the swap slot of some other page.  So look at
 the entry again after reading its order, and start over if it has changed.
 
-One window is left.  shmem_split_large_entry() splits the entry with
-xas_try_split() and then stores the new swap values, so for a moment the
-new entries all hold the old value.  A lockless lookup at that moment can
-return the slot of another page of the same large entry, and mincore()
-then reports that page's state.  Only the i_pages lock, or a sequence
-count around the split, would close this.
+That alone leaves a window while shmem_split_large_entry() runs.
+xas_try_split() gives every new piece the old value, and the pieces get
+their own values afterwards, so for a moment a piece has its new order
+and the wrong value:
 
-Testing hit this window, but only after it was made wider.  A KASAN and
-lockdep kernel had a 500 microsecond delay added after xas_try_split().
-Sixteen processes called mincore() on a tmpfs file while one page of a
-large swap entry was swapped in and the file was then hole punched and
-truncated.  In 80 trials the lookup returned another page's slot 41,963
-times.  There were no KASAN or lockdep reports.  Without the delay the
-window was not counted, and no wrong mincore() result was shown in either
-case.
+  CPU0                                 CPU1
+  shmem_split_large_entry(index 0)
+    xas_try_split(&xas, old, 9)
+    (pieces 0, 64, ... 448 are now
+    order 6, all holding old)
+                                       __shmem_softleaf_entry(index 200)
+                                         xas_load() == old
+                                         xas_get_order() == 6
+                                         xas_reload() == old
+                                         returns old + 200 - 192
+    __xa_store(192, old + 192)
 
-One process is still slower than without this patch because each
-swapped-out page is looked up twice: by filemap_get_entry() in
-mincore_page(), then here.
+mincore() then reports page 8's state for page 200.  The i_pages lock
+closes this, because the split runs under it.
+
+Close it without the lock.  shmem_split_large_entry() now passes the value
+of the piece being split to xas_try_split(), which is right for the first
+new piece, and stores the other pieces' values from the top down.  So
+while a piece still has the wrong value, the piece below it has the same
+value, and two pieces never have the same swap value otherwise.
+__shmem_softleaf_entry() looks at the entry below its piece before it
+looks at its own entry again.  If that holds the same value, it does the
+lookup again under the i_pages lock, which waits for the split.  Two
+adjacent swapin-error markers also take that slower path, which is
+harmless.
+
+Each swapped-out page is now looked up three times: by
+filemap_get_entry() in mincore_page(), then here, plus the entry below.
 
 Link: https://lore.kernel.org/sashiko-outbox-255285@kernel.org [1]
 Cc: Lorenzo Stoakes <ljs@kernel.org>
@@ -62,3 +77,10 @@ Cc: Shakeel Butt <shakeel.butt@linux.dev>
 Cc: Pedro Falcato <pfalcato@suse.de>
 Cc: Jann Horn <jannh@google.com>
 Cc: Matthew Wilcox <willy@infradead.org>
+---
+This replaces the queued
+mm-mincore-use-correct-swap-entry-for-large-swapped-out-shmem-folios-fix.patch
+and applies on top of "[PATCH v2] mm/mincore: use correct swap entry for
+large swapped out shmem folios".  The numbers above were measured with the
+earlier version of this fix, which had no split check and no change to
+shmem_split_large_entry().  This version was not built, run or measured.

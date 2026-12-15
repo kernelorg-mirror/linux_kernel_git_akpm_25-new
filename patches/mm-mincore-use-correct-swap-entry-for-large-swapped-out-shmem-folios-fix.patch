@@ -1,6 +1,6 @@
 From: Andrew Morton <akpm@linux-foundation.org>
 Subject: mm-mincore-use-correct-swap-entry-for-large-swapped-out-shmem-folios-fix
-Date: Mon, 07 Dec 2026 16:20:00 -0800
+Date: Tue, 15 Dec 2026 10:55:00 -0800
 
 don't take the i_pages lock for each swapped-out page
 
@@ -11,7 +11,8 @@ every swapped-out page.  Sashiko asked about this [1].
 
 x86_64 KVM guest with 64 CPUs, a 128MB tmpfs file swapped out to zram,
 each process calls mincore() on the whole file through its own mapping.
-Medians of six runs, without this patch, with it, and with this fix:
+Medians of six runs, without this patch, with it, and with an earlier
+version of this fix which lacked the split check described below:
 
                                  without      with     fixed
   huge=never
@@ -28,25 +29,39 @@ folio, xas_get_order() takes the folio's sibling slots for the swap
 entry's and we would return the swap slot of some other page.  So look at
 the entry again after reading its order, and start over if it has changed.
 
-One window is left.  shmem_split_large_entry() splits the entry with
-xas_try_split() and then stores the new swap values, so for a moment the
-new entries all hold the old value.  A lockless lookup at that moment can
-return the slot of another page of the same large entry, and mincore()
-then reports that page's state.  Only the i_pages lock, or a sequence
-count around the split, would close this.
+That alone leaves a window while shmem_split_large_entry() runs.
+xas_try_split() gives every new piece the old value, and the pieces get
+their own values afterwards, so for a moment a piece has its new order
+and the wrong value:
 
-Testing hit this window, but only after it was made wider.  A KASAN and
-lockdep kernel had a 500 microsecond delay added after xas_try_split().
-Sixteen processes called mincore() on a tmpfs file while one page of a
-large swap entry was swapped in and the file was then hole punched and
-truncated.  In 80 trials the lookup returned another page's slot 41,963
-times.  There were no KASAN or lockdep reports.  Without the delay the
-window was not counted, and no wrong mincore() result was shown in either
-case.
+  CPU0                                 CPU1
+  shmem_split_large_entry(index 0)
+    xas_try_split(&xas, old, 9)
+    (pieces 0, 64, ... 448 are now
+    order 6, all holding old)
+                                       __shmem_softleaf_entry(index 200)
+                                         xas_load() == old
+                                         xas_get_order() == 6
+                                         xas_reload() == old
+                                         returns old + 200 - 192
+    __xa_store(192, old + 192)
 
-One process is still slower than without this patch because each
-swapped-out page is looked up twice: by filemap_get_entry() in
-mincore_page(), then here.
+mincore() then reports page 8's state for page 200.  The i_pages lock
+closes this, because the split runs under it.
+
+Close it without the lock.  shmem_split_large_entry() now passes the value
+of the piece being split to xas_try_split(), which is right for the first
+new piece, and stores the other pieces' values from the top down.  So
+while a piece still has the wrong value, the piece below it has the same
+value, and two pieces never have the same swap value otherwise.
+__shmem_softleaf_entry() looks at the entry below its piece before it
+looks at its own entry again.  If that holds the same value, it does the
+lookup again under the i_pages lock, which waits for the split.  Two
+adjacent swapin-error markers also take that slower path, which is
+harmless.
+
+Each swapped-out page is now looked up three times: by
+filemap_get_entry() in mincore_page(), then here, plus the entry below.
 
 Link: https://lore.kernel.org/sashiko-outbox-255285@kernel.org [1]
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
@@ -63,14 +78,25 @@ Cc: Shakeel Butt <shakeel.butt@linux.dev>
 Cc: Pedro Falcato <pfalcato@suse.de>
 Cc: Jann Horn <jannh@google.com>
 Cc: Matthew Wilcox <willy@infradead.org>
+---
+This replaces the queued
+mm-mincore-use-correct-swap-entry-for-large-swapped-out-shmem-folios-fix.patch
+and applies on top of "[PATCH v2] mm/mincore: use correct swap entry for
+large swapped out shmem folios".  The numbers above were measured with the
+earlier version of this fix, which had no split check and no change to
+shmem_split_large_entry().  This version was not built, run or measured.
 
- mm/shmem.c |   15 +++++++++++----
- 1 file changed, 11 insertions(+), 4 deletions(-)
+ mm/shmem.c |   48 ++++++++++++++++++++++++++++++++++++++----------
+ 1 file changed, 38 insertions(+), 10 deletions(-)
 
 --- a/mm/shmem.c~mm-mincore-use-correct-swap-entry-for-large-swapped-out-shmem-folios-fix
 +++ a/mm/shmem.c
-@@ -1262,15 +1262,22 @@ static softleaf_t __shmem_softleaf_entry
+@@ -1260,17 +1260,39 @@ static softleaf_t __shmem_softleaf_entry
+ {
+ 	softleaf_t softleaf = softleaf_mk_none();
  	XA_STATE(xas, &mapping->i_pages, index);
++	bool locked = false;
++	pgoff_t first;
  	void *entry;
  
 +	rcu_read_lock();
@@ -85,6 +111,17 @@ Cc: Matthew Wilcox <willy@infradead.org>
  	if (xa_is_value(entry)) {
 -		softleaf = radix_to_swp_entry(entry);
  		*order = xas_get_order(&xas);
++		smp_rmb();
++		/*
++		 * Until shmem_split_large_entry() has stored our value, the
++		 * piece below ours holds the same one: wait under the lock.
++		 */
++		first = round_down(index, 1 << *order);
++		if (!locked && first && xa_load(xas.xa, first - 1) == entry) {
++			xas_lock_irq(&xas);
++			locked = true;
++			goto repeat;
++		}
 +		/* The entry can be replaced under us: look at it again */
 +		smp_rmb();
 +		if (xas_reload(&xas) != entry)
@@ -92,8 +129,44 @@ Cc: Matthew Wilcox <willy@infradead.org>
 +		softleaf = radix_to_swp_entry(entry);
  	}
 -	xas_unlock_irq(&xas);
++	if (locked)
++		xas_unlock_irq(&xas);
 +	rcu_read_unlock();
  
  	return softleaf;
  }
+@@ -2538,21 +2560,27 @@ static int shmem_split_large_entry(struc
+ 		split_order = xas_try_split_min_order(cur_order);
+ 
+ 		while (cur_order > 0) {
+-			pgoff_t aligned_index =
+-				round_down(index, 1 << cur_order);
+-			pgoff_t swap_offset = aligned_index - swap_index;
++			pgoff_t aligned_index;
++			pgoff_t swap_offset;
++			swp_entry_t piece;
++
++			aligned_index = round_down(index, 1 << cur_order);
++			swap_offset = aligned_index - swap_index;
++			piece = swp_entry(swp_type(swap),
++					  swp_offset(swap) + swap_offset);
+ 
+ 			xas_set_order(&xas, index, split_order);
+-			xas_try_split(&xas, old, cur_order);
++			xas_try_split(&xas, swp_to_radix_entry(piece), cur_order);
+ 			if (xas_error(&xas))
+ 				goto unlock;
+ 
+ 			/*
+ 			 * Re-set the swap entry after splitting, and the swap
+ 			 * offset of the original large entry must be continuous.
++			 * Go from the top, for __shmem_softleaf_entry().
+ 			 */
+-			for (i = 0; i < 1 << cur_order;
+-			     i += (1 << split_order)) {
++			for (i = (1 << cur_order) - (1 << split_order); i >= 0;
++			     i -= (1 << split_order)) {
+ 				swp_entry_t tmp;
+ 
+ 				tmp = swp_entry(swp_type(swap),
 _
