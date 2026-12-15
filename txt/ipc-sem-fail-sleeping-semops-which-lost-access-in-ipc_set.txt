@@ -1,0 +1,52 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: ipc/sem: fail sleeping semops which lost access in IPC_SET
+Date: Sun, 13 Dec 2026 23:05:00 -0800
+
+A task can change a semaphore after its access to the set was revoked.
+With a set of mode 0666 and value 0, a task with another uid blocks in
+semop(-1).  The owner then sets mode 0600 with semctl(IPC_SET) and does
+semop(+1).  A new semop() from the other uid fails with EACCES, but the
+sleeping one is performed: it returns 0 and the value goes back to 0.
+
+semctl(IPC_SET) only updates the permissions.  An operation which is
+already sleeping in semtimedop() stays queued, and update_queue() later
+performs it for its task without checking that task's access again.
+
+Make IPC_SET check the sleepers.  Each queued operation records the
+credentials of its task, and IPC_SET calls ipcperms() under those
+credentials and fails with -EACCES the operations which no longer pass.
+All other sleepers stay where they are in the queues and see nothing.
+
+IPC_SET cannot see an operation which passed the access check at the top
+of semtimedop() and is not queued yet, so check again, with the lock
+held, before queueing.  The check is not repeated for an operation which
+completes without sleeping.
+
+msgctl(IPC_SET) wakes all its sleepers and has them retry.  That is not
+done here because a task which waits for a semaphore to become zero would
+miss a zero which came and went while it was off the queue.
+
+IPC_SET does not call ipcperms() for a sleeper, because ipcperms() acts
+on the calling task: audit_ipc_obj() would overwrite the IPC_SET caller's
+audit record, ns_capable() would set PF_SUPERPRIV on the caller (process
+accounting reports that as "used superuser privileges") and would log a
+capability denial against the caller's pid, and so would an LSM denial.
+So split the mode check out of ipcperms() as ipc_mode_permits() and test
+the sleeper's CAP_IPC_OWNER with security_capable(CAP_OPT_NOAUDIT), which
+does none of that.  The LSM's ipc_permission hook is not called again for
+a sleeper: IPC_SET does not change the labels which it decides on.
+
+So a sleeper which IPC_SET fails gets no denial record, where a new
+semop() from the same task can get one.  The only such record is the
+LSM's record of the CAP_IPC_OWNER denial; a refusal by the mode alone was
+never logged.  That record names current's pid, comm and system call, and
+here current is the task which called IPC_SET, so it would blame the
+wrong task for a check it did not ask for.  Nothing is hidden by leaving
+it out: IPC_SET and the new owner and mode are in the caller's
+AUDIT_IPC_SET_PERM record, and the sleeper's own system call exit record
+shows semop() failing with EACCES.
+
+Reported-by: Sanghyun Park <z2ad0nam@gmail.com>
+Cc: Davidlohr Bueso <dave@stgolabs.net>
+Cc: Hyunho Song <songhh06101@gmail.com>
+Cc: Manfred Spraul <manfred@colorfullife.com>
