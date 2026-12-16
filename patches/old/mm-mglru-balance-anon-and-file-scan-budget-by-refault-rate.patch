@@ -1,10 +1,10 @@
 From: Kairui Song <kasong@tencent.com>
 Subject: mm/mglru: balance anon and file scan budget by refault rate
-Date: Sat, 14 Nov 2026 02:55:32 +0800
+Date: Sun, 15 Nov 2026 04:07:54 +0800
 
-Replace get_type_to_scan() and isolate_folios(), which selected one
-type per batch, with a proportional split of the scan budget between
-anon and file, and scan both types each round.
+Replace get_type_to_scan() and isolate_folios(), which selected one type
+per batch, with a proportional split of the scan budget between anon and
+file, and scan both types each round.
 
 lru_gen_balance_scan() splits the total by
 
@@ -26,27 +26,25 @@ scanning as the old code did.
 
 The proportional protection and priority reduction are applied to the
 total once, before the split, and each budget is capped at its type's
-evictable size. Regular reclaim derives the total from the evictable
-sizes, so the budgets sum to it. The proactive path re-splits the
-remaining target each round, so eviction keeps working while either
-type makes progress, until the target is met or no progress is
-possible. The debugfs scan_control gets .priority = DEF_PRIORITY so
-eviction starts from the oldest gen and reports the default priority
-in the tracepoints.
+evictable size.  Regular reclaim derives the total from the evictable
+sizes, so the budgets sum to it.  The proactive path re-splits the
+remaining target each round, so eviction keeps working while either type
+makes progress, until the target is met or no progress is possible.  The
+debugfs scan_control gets .priority = DEF_PRIORITY so eviction starts from
+the oldest gen and reports the default priority in the tracepoints.
 
-Note that we are already lenient with the debugfs proactive
-reclaim interface. We may reclaim one generation ahead even
-at `DEF_PRIORITY`, and with extreme swappiness values such
-as 1 and 200, we may not fall back to the other type.
+Note that we are already lenient with the debugfs proactive reclaim
+interface.  We may reclaim one generation ahead even at `DEF_PRIORITY`,
+and with extreme swappiness values such as 1 and 200, we may not fall back
+to the other type.
 
-To address these cases and preserve the behavior of the
-previous model before scan-budget-based reclaim, we would
-need to add another flag to `scan_control`. However, this
-may not be worthwhile for a debugfs interface that is likely
-to be rarely used, especially given that we already have
-memory-level and node-level proactive reclaim interfaces.
+To address these cases and preserve the behavior of the previous model
+before scan-budget-based reclaim, we would need to add another flag to
+`scan_control`.  However, this may not be worthwhile for a debugfs
+interface that is likely to be rarely used, especially given that we
+already have memory-level and node-level proactive reclaim interfaces.
 
-Link: https://lore.kernel.org/20261113185541.70203-8-baohua@kernel.org
+Link: https://patch.msgid.link/20261114200803.23129-8-baohua@kernel.org
 Signed-off-by: Kairui Song <kasong@tencent.com>
 Signed-off-by: Barry Song (Xiaomi) <baohua@kernel.org>
 Signed-off-by: Gaofei Lyu <lyugaofei@xiaomi.com>
@@ -74,15 +72,13 @@ Cc: Yuanchu Xie <yuanchu@google.com>
 Cc: Bo Zhang <zhangbo56@xiaomi.com>
 Cc: Hui Zhu <zhuhui@kylinos.cn>
 Cc: Siddharth Chintamaneni <sidchintamaneni@gmail.com>
-Cc: Bo Zhang <zhangbo0325@gmail.com>
----
 
  mm/vmscan.c |  227 +++++++++++++++++++++++++++++++-------------------
  1 file changed, 142 insertions(+), 85 deletions(-)
 
 --- a/mm/vmscan.c~mm-mglru-balance-anon-and-file-scan-budget-by-refault-rate
 +++ a/mm/vmscan.c
-@@ -4863,79 +4863,110 @@ static int get_tier_idx(struct lruvec *l
+@@ -4865,79 +4865,110 @@ static int get_tier_idx(struct lruvec *l
  	return tier - 1;
  }
  
@@ -109,8 +105,8 @@ Cc: Bo Zhang <zhangbo0325@gmail.com>
 + * r_file / r_anon: refault rate for file / anon.
 + * w_file / w_anon: LRU size weight of file / anon.
 + *
-+ * We don't calculate the scan cost, MGLRU uses lazy promotion, which will
-+ * cancel the scan budget natually.
++ * We don't calculate the scan cost. MGLRU uses lazy promotion, which will
++ * cancel the scan budget naturally.
 + */
 +static void lru_gen_balance_scan(struct lruvec *lruvec, int swappiness,
 +		unsigned long total_scan, unsigned long nr[])
@@ -250,7 +246,7 @@ Cc: Bo Zhang <zhangbo0325@gmail.com>
  {
  	LIST_HEAD(list);
  	LIST_HEAD(clean);
-@@ -4944,8 +4975,8 @@ static int evict_folios(unsigned long nr
+@@ -4946,8 +4977,8 @@ static int evict_folios(unsigned long nr
  	enum node_stat_item item;
  	struct reclaim_stat stat;
  	struct lru_gen_mm_walk *walk;
@@ -261,7 +257,7 @@ Cc: Bo Zhang <zhangbo0325@gmail.com>
  	unsigned long total_reclaimed = 0;
  	bool skip_retry = false;
  	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
-@@ -4956,8 +4987,9 @@ static int evict_folios(unsigned long nr
+@@ -4958,8 +4989,9 @@ static int evict_folios(unsigned long nr
  	/* In case folio deletion left empty old gens, flush them */
  	try_to_inc_min_seq(lruvec, swappiness);
  
@@ -273,7 +269,7 @@ Cc: Bo Zhang <zhangbo0325@gmail.com>
  	nr_isolated = isolated;
  	if (nr_isolated)
  		__mod_node_page_state(pgdat, NR_ISOLATED_ANON + type,
-@@ -4979,7 +5011,7 @@ retry:
+@@ -4981,7 +5013,7 @@ retry:
  	if (isolated)
  		handle_reclaim_writeback(isolated, pgdat, sc, &stat);
  	trace_mm_vmscan_lru_shrink_inactive(pgdat->node_id,
@@ -282,7 +278,7 @@ Cc: Bo Zhang <zhangbo0325@gmail.com>
  			type ? LRU_INACTIVE_FILE : LRU_INACTIVE_ANON);
  
  	list_for_each_entry_safe_reverse(folio, next, &list, lru) {
-@@ -5056,18 +5088,18 @@ static bool should_run_aging(struct lruv
+@@ -5058,18 +5090,18 @@ static bool should_run_aging(struct lruv
  	return evictable_min_seq(min_seq, swappiness) + MIN_NR_GENS == max_seq;
  }
  
@@ -313,7 +309,7 @@ Cc: Bo Zhang <zhangbo0325@gmail.com>
  }
  
  static bool should_abort_scan(struct lruvec *lruvec, struct scan_control *sc)
-@@ -5100,6 +5132,30 @@ static bool should_abort_scan(struct lru
+@@ -5102,6 +5134,30 @@ static bool should_abort_scan(struct lru
  	return true;
  }
  
@@ -344,7 +340,7 @@ Cc: Bo Zhang <zhangbo0325@gmail.com>
  /*
   * For future optimizations:
   * 1. Defer try_to_inc_max_seq() to workqueues to reduce latency for memcg
-@@ -5107,8 +5163,8 @@ static bool should_abort_scan(struct lru
+@@ -5109,8 +5165,8 @@ static bool should_abort_scan(struct lru
   */
  static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
  {
@@ -354,7 +350,7 @@ Cc: Bo Zhang <zhangbo0325@gmail.com>
  	int swappiness = get_swappiness(lruvec, sc);
  	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
  
-@@ -5125,9 +5181,9 @@ static bool try_to_shrink_lruvec(struct
+@@ -5127,9 +5183,9 @@ static bool try_to_shrink_lruvec(struct
  			return false;
  	}
  
@@ -367,7 +363,7 @@ Cc: Bo Zhang <zhangbo0325@gmail.com>
  		DEFINE_MAX_SEQ(lruvec);
  
  		if (mem_cgroup_below_min(sc->target_mem_cgroup, memcg)) {
-@@ -5142,9 +5198,7 @@ static bool try_to_shrink_lruvec(struct
+@@ -5144,9 +5200,7 @@ static bool try_to_shrink_lruvec(struct
  			should_age = true;
  		}
  
@@ -378,7 +374,7 @@ Cc: Bo Zhang <zhangbo0325@gmail.com>
  			break;
  
  		if (should_abort_scan(lruvec, sc))
-@@ -5157,7 +5211,6 @@ static bool try_to_shrink_lruvec(struct
+@@ -5159,7 +5213,6 @@ static bool try_to_shrink_lruvec(struct
  		if (root_reclaim(sc) && should_age)
  			break;
  
@@ -386,7 +382,7 @@ Cc: Bo Zhang <zhangbo0325@gmail.com>
  		cond_resched();
  	}
  
-@@ -5769,8 +5822,8 @@ static int run_aging(struct lruvec *lruv
+@@ -5771,8 +5824,8 @@ static int run_aging(struct lruvec *lruv
  static int run_eviction(struct lruvec *lruvec, unsigned long seq, struct scan_control *sc,
  			int swappiness, unsigned long nr_to_reclaim)
  {
@@ -396,7 +392,7 @@ Cc: Bo Zhang <zhangbo0325@gmail.com>
  
  	if (seq + MIN_NR_GENS > max_seq)
  		return -EINVAL;
-@@ -5786,8 +5839,11 @@ static int run_eviction(struct lruvec *l
+@@ -5788,8 +5841,11 @@ static int run_eviction(struct lruvec *l
  		if (sc->nr_reclaimed >= nr_to_reclaim)
  			return 0;
  
@@ -410,7 +406,7 @@ Cc: Bo Zhang <zhangbo0325@gmail.com>
  			return 0;
  
  		cond_resched();
-@@ -5850,6 +5906,7 @@ static ssize_t lru_gen_seq_write(struct
+@@ -5852,6 +5908,7 @@ static ssize_t lru_gen_seq_write(struct
  		.may_writepage = true,
  		.may_unmap = true,
  		.may_swap = true,

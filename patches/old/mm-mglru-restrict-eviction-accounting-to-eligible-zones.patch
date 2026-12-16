@@ -1,6 +1,6 @@
 From: "Barry Song (Xiaomi)" <baohua@kernel.org>
 Subject: mm/mglru: restrict eviction accounting to eligible zones
-Date: Sat, 14 Nov 2026 02:55:37 +0800
+Date: Sun, 15 Nov 2026 04:07:59 +0800
 
 For both lruvec_evictable_size() and lru_gen_imbalanced(), only count
 eligible zones up to sc->reclaim_idx.  This avoids overestimating the
@@ -16,18 +16,32 @@ Previously, lruvec_is_sizable() counted folios across all zones.  With
 accounting now restricted to zones up to sc->reclaim_idx, the estimated
 size may be significantly smaller, potentially leading to premature OOM.
 
-To avoid this, skip the sizing check when reclaim is restricted to zones
-below ZONE_NORMAL.  As in __alloc_pages_may_oom(), triggering OOM for
-low-zone allocations is generally pointless.
+To avoid this and simplify the implementation, allow lru_gen_age_node() to
+count folios from all zones.
 
-Furthermore, defer the sizing check until reclaim reaches a very low
-sc->priority to reduce the risk of premature OOM.
+Note that min_ttl currently has several issues and does not work as
+expected.
 
-Link: https://lore.kernel.org/20261113185541.70203-13-baohua@kernel.org
+First, reclaim does not enforce min_ttl on a per-memcg basis, so folios
+from memcgs whose generations are all younger than min_ttl can still be
+reclaimed.
+
+Second, the LRU size check is coupled with the min_ttl check, which can
+lead to premature OOM.  For example, consider a system with 100 memcgs,
+each containing fewer than 16 MB of evictable folios.  At priority 12,
+shifting each memcg's LRU size by sc->priority can yield zero, causing all
+memcgs to be considered unreclaimable even if their generations are older
+than min_ttl.
+
+These issues should be addressed in a separate patch series rather than as
+part of this eviction accounting change.
+
+Link: https://patch.msgid.link/20261114200803.23129-13-baohua@kernel.org
 Signed-off-by: Bo Zhang <zhangbo56@xiaomi.com>
 Signed-off-by: Barry Song (Xiaomi) <baohua@kernel.org>
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
 Co-developed-by: Bo Zhang <zhangbo56@xiaomi.com>
+Reviewed-by: Ridong Chen <ridong.chen@linux.dev>
 Cc: Axel Rasmussen <axelrasmussen@google.com>
 Cc: Baolin Wang <baolin.wang@linux.alibaba.com>
 Cc: Baoquan He <baoquan.he@linux.dev>
@@ -41,7 +55,6 @@ Cc: <liuxiang.277@bytedance.com>
 Cc: <lyugaofei@xiaomi.com>
 Cc: Michal Hocko <mhocko@kernel.org>
 Cc: Qi Zheng <qi.zheng@linux.dev>
-Cc: Ridong Chen <ridong.chen@linux.dev>
 Cc: Mike Rapoport <rppt@kernel.org>
 Cc: Shakeel Butt <shakeel.butt@linux.dev>
 Cc: Suren Baghdasaryan <surenb@google.com>
@@ -51,12 +64,11 @@ Cc: Yuanchu Xie <yuanchu@google.com>
 Cc: Hui Zhu <zhuhui@kylinos.cn>
 Cc: Siddharth Chintamaneni <sidchintamaneni@gmail.com>
 Cc: Bo Zhang <zhangbo0325@gmail.com>
----
 
  mm/trace_vmscan.h |    4 ++--
- mm/vmscan.c       |   26 ++++++++++++++++----------
- mm/vmscan.h       |    5 +++--
- 3 files changed, 21 insertions(+), 14 deletions(-)
+ mm/vmscan.c       |   29 +++++++++++++++++------------
+ mm/vmscan.h       |    7 ++++---
+ 3 files changed, 23 insertions(+), 17 deletions(-)
 
 --- a/mm/trace_vmscan.h~mm-mglru-restrict-eviction-accounting-to-eligible-zones
 +++ a/mm/trace_vmscan.h
@@ -74,72 +86,82 @@ Cc: Bo Zhang <zhangbo0325@gmail.com>
  		__entry->priority = sc->priority;
 --- a/mm/vmscan.c~mm-mglru-restrict-eviction-accounting-to-eligible-zones
 +++ a/mm/vmscan.c
-@@ -4205,8 +4205,8 @@ static void set_initial_priority(struct
+@@ -4207,8 +4207,9 @@ static void set_initial_priority(struct
  	sc->priority = clamp(priority, DEF_PRIORITY / 2, DEF_PRIORITY);
  }
  
 -static void lruvec_evictable_size(struct lruvec *lruvec, int swappiness,
 -				  unsigned long nr[])
 +static void lruvec_evictable_size(struct lruvec *lruvec, struct scan_control *sc,
-+				  int swappiness, unsigned long nr[])
++				  int swappiness, unsigned long nr[],
++				  int max_zone)
  {
  	int type;
  	unsigned long seq;
-@@ -4219,7 +4219,7 @@ static void lruvec_evictable_size(struct
+@@ -4221,16 +4222,17 @@ static void lruvec_evictable_size(struct
  
  	for_each_evictable_type(type, swappiness) {
  		for (seq = min_seq[type]; seq <= max_seq; seq++)
 -			nr[type] += lruvec_gen_size(lrugen, type, seq);
-+			nr[type] += lruvec_gen_size(lrugen, type, seq, sc->reclaim_idx + 1);
++			nr[type] += lruvec_gen_size(lrugen, type, seq, max_zone);
  	}
  }
  
-@@ -4228,7 +4228,7 @@ static bool lruvec_is_sizable(struct lru
+-static bool lruvec_is_sizable(struct lruvec *lruvec, struct scan_control *sc)
++static bool lruvec_is_sizable(struct lruvec *lruvec, struct scan_control *sc,
++		int max_zone)
+ {
  	unsigned long total, sizes[ANON_AND_FILE];
  	int swappiness = get_swappiness(lruvec, sc);
  
 -	lruvec_evictable_size(lruvec, swappiness, sizes);
-+	lruvec_evictable_size(lruvec, sc, swappiness, sizes);
++	lruvec_evictable_size(lruvec, sc, swappiness, sizes, max_zone);
  	total = sizes[LRU_GEN_ANON] + sizes[LRU_GEN_FILE];
  
  	/* whether the size is big enough to be helpful */
-@@ -4247,7 +4247,13 @@ static bool lruvec_is_reclaimable(struct
+@@ -4249,7 +4251,8 @@ static bool lruvec_is_reclaimable(struct
  	if (mem_cgroup_below_min(NULL, memcg))
  		return false;
  
 -	if (!lruvec_is_sizable(lruvec, sc))
-+	/*
-+	 * As in __alloc_pages_may_oom(), avoid triggering OOM for low-zone
-+	 * allocations. Also, defer the LRU size check until reclaim reaches
-+	 * a very low priority to avoid premature OOM.
-+	 */
-+	if (sc->priority <= 1 && sc->reclaim_idx >= ZONE_NORMAL &&
-+	    !lruvec_is_sizable(lruvec, sc))
++	/* counting all zones to avoid premature OOM */
++	if (!lruvec_is_sizable(lruvec, sc, MAX_NR_ZONES))
  		return false;
  
  	gen = lru_gen_from_seq(evictable_min_seq(min_seq, swappiness));
-@@ -5088,9 +5094,9 @@ static bool lru_gen_imbalanced(struct lr
+@@ -5104,9 +5107,11 @@ static bool lru_gen_imbalanced(struct lr
  	for_each_evictable_type(type, swappiness) {
  		unsigned long seq;
  
--		youngest[type] = lruvec_gen_size(lrugen, type, max_seq);
-+		youngest[type] = lruvec_gen_size(lrugen, type, max_seq, sc->reclaim_idx + 1);
+-		youngest += lruvec_gen_size(lrugen, type, max_seq);
++		youngest += lruvec_gen_size(lrugen, type, max_seq,
++					    sc->reclaim_idx + 1);
  		for (seq = min_seq[type]; seq < max_seq; seq++)
--			old[type] += lruvec_gen_size(lrugen, type, seq);
-+			old[type] += lruvec_gen_size(lrugen, type, seq, sc->reclaim_idx + 1);
+-			old += lruvec_gen_size(lrugen, type, seq);
++			old += lruvec_gen_size(lrugen, type, seq,
++					       sc->reclaim_idx + 1);
  	}
  
  	/* the vast majority of pages sit in the youngest gen */
-@@ -5143,7 +5149,7 @@ static void lru_gen_prepare_scan(struct
+@@ -5140,7 +5145,7 @@ static void lru_gen_prepare_scan(struct
  {
  	unsigned long total;
  
 -	lruvec_evictable_size(lruvec, swappiness, nr_to_scan);
-+	lruvec_evictable_size(lruvec, sc, swappiness, nr_to_scan);
++	lruvec_evictable_size(lruvec, sc, swappiness, nr_to_scan, sc->reclaim_idx + 1);
  	total = nr_to_scan[LRU_GEN_ANON] + nr_to_scan[LRU_GEN_FILE];
  
  	total = apply_proportional_protection(memcg, sc, total);
-@@ -5854,7 +5860,7 @@ static int lru_gen_seq_show(struct seq_f
+@@ -5327,7 +5332,7 @@ static int shrink_one(struct lruvec *lru
+ 	if (need_rotate)
+ 		return MEMCG_LRU_YOUNG;
+ 
+-	if (lruvec_is_sizable(lruvec, sc))
++	if (lruvec_is_sizable(lruvec, sc, sc->reclaim_idx + 1))
+ 		return 0;
+ 
+ 	/* one retry if too small */
+@@ -5857,7 +5862,7 @@ static int lru_gen_seq_show(struct seq_f
  			char mark = full && seq < min_seq[type] ? 'x' : ' ';
  
  			seq_printf(m, " %10lu%c",
@@ -148,20 +170,23 @@ Cc: Bo Zhang <zhangbo0325@gmail.com>
  		}
  
  		seq_putc(m, '\n');
-@@ -5907,7 +5913,7 @@ static int run_eviction(struct lruvec *l
+@@ -5910,7 +5915,7 @@ static int run_eviction(struct lruvec *l
  		if (sc->nr_reclaimed >= nr_to_reclaim)
  			return 0;
  
 -		lruvec_evictable_size(lruvec, swappiness, nr_to_scan);
-+		lruvec_evictable_size(lruvec, sc, swappiness, nr_to_scan);
++		lruvec_evictable_size(lruvec, sc, swappiness, nr_to_scan, sc->reclaim_idx + 1);
  		lru_gen_balance_scan(lruvec, swappiness,
  				     nr_to_reclaim - sc->nr_reclaimed, nr_to_scan);
  
 --- a/mm/vmscan.h~mm-mglru-restrict-eviction-accounting-to-eligible-zones
 +++ a/mm/vmscan.h
-@@ -119,12 +119,13 @@ struct scan_control {
+@@ -117,14 +117,15 @@ struct scan_control {
+ };
+ 
  #ifdef CONFIG_LRU_GEN
- /* The number of pages of @type in the generation @seq, summed over all zones */
+-/* The number of pages of @type in the generation @seq, summed over all zones */
++/* Number of pages of @type in generation @seq below @max_zone */
  static inline unsigned long lruvec_gen_size(struct lru_gen_folio *lrugen,
 -					    int type, unsigned long seq)
 +					    int type, unsigned long seq,
