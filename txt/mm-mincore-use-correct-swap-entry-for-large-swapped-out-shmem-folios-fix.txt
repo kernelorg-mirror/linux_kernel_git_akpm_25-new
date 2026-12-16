@@ -5,22 +5,46 @@ Date: Tue, 15 Dec 2026 10:55:00 -0800
 don't take the i_pages lock for each swapped-out page
 
 mincore() of a swapped-out tmpfs file is slower with this patch, and about
-100 times slower when many processes do it to the same file.
+430 times slower when 64 processes do it to the same file.
 __shmem_softleaf_entry() takes the i_pages lock, with interrupts off, for
 every swapped-out page.  Sashiko asked about this [1].
 
 x86_64 KVM guest with 64 CPUs, a 128MB tmpfs file swapped out to zram,
 each process calls mincore() on the whole file through its own mapping.
-Medians of six runs, without this patch, with it, and with an earlier
-version of this fix which lacked the split check described below:
+Six runs of 3 seconds per cell, which agree to within 4%, on mainline,
+with this patch, and with this fix on top:
 
-                                 without      with     fixed
+                                mainline   patched     fixed
   huge=never
-    one process, ns/page            33.8      50.8      44.4
-    64 processes, pages/s           765M      7.3M      594M
+    one process, ns/page            38.0      55.9      73.6
+    64 processes, pages/s          1262M     2.95M      643M
   huge=always
-    one process, ns/page            35.1      50.9      47.7
-    64 processes, pages/s           739M      7.1M      606M
+    one process, ns/page            38.6      63.0      82.4
+    64 processes, pages/s          1231M     2.75M      592M
+
+With 64 processes the fix is over 200 times faster than the lock, but
+still half of mainline.  One process takes about 30% longer than with the
+lock and about twice as long as on mainline: see the end of this
+changelog.  mincore() of pages which are in the page cache is unchanged.
+
+The lock also starves other users of the file.  64 processes in mincore()
+while one task swaps a 256MB file in through userfaultfd, three runs of 5
+seconds:
+
+                                mainline   patched     fixed
+    mincore(), pages/s             1027M      2.6M      691M
+    swapin, pages/s               146427        77    130550
+
+The fixed swapin rate is 11% below mainline's, but the runs overlap
+(128075-145848 against 129274-146942).
+
+One CPU calling mincore() in a loop on a file which the other CPUs are
+working on costs those CPUs no more with the fix than it does on
+mainline.  Tasks which fault pages in and then punch holes, or which
+truncate, lose 13-21% on mainline, 18-27% with the patch and 7-22% with
+the fix (three pairs of 10 second runs).  The looping mincore() itself,
+while the other CPUs do MADV_PAGEOUT and then read(), manages 4.2M pages/s
+on mainline, 13 thousand with the patch and 2.8M with the fix.
 
 Read the entry and its order under rcu_read_lock() instead, as
 shmem_confirm_swap() does.  The entry can be replaced between xas_load()
@@ -62,6 +86,7 @@ harmless.
 
 Each swapped-out page is now looked up three times: by
 filemap_get_entry() in mincore_page(), then here, plus the entry below.
+That is why one process is slower with this fix than with the lock.
 
 Link: https://lore.kernel.org/sashiko-outbox-255285@kernel.org [1]
 Cc: Lorenzo Stoakes <ljs@kernel.org>
@@ -78,9 +103,9 @@ Cc: Pedro Falcato <pfalcato@suse.de>
 Cc: Jann Horn <jannh@google.com>
 Cc: Matthew Wilcox <willy@infradead.org>
 ---
-This replaces the queued
-mm-mincore-use-correct-swap-entry-for-large-swapped-out-shmem-folios-fix.patch
-and applies on top of "[PATCH v2] mm/mincore: use correct swap entry for
-large swapped out shmem folios".  The numbers above were measured with the
-earlier version of this fix, which had no split check and no change to
-shmem_split_large_entry().  This version was not built, run or measured.
+The numbers above are from this version of the fix.  The split window was
+tested with delays added to widen it: 8 tasks splitting order-9 entries
+against 96 tasks in mincore() gave 0 wrong answers in 410758.  The same
+test with the check of the entry below taken out gave 201 wrong answers.
+Not exercised: the xas_retry() branch, and weakly ordered CPUs (all of
+this was on x86_64).
