@@ -1,0 +1,69 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: ipc/sem: scan the waiters once after a large semop()
+Date: Thu, 17 Dec 2026 13:40:00 -0800
+
+A user can make one semop() call spin under a semaphore set's lock, with
+preemption disabled, for a very long time.
+
+The user has to be root in a user namespace which owns an IPC namespace.
+Where unprivileged user namespaces are allowed, any local user gets that
+with "unshare -Ur -i", and rootless container tools set things up the same
+way.  Ubuntu's default AppArmor policy lets only selected programs create
+user namespaces, so there it takes one of those programs.
+
+After a semop() which changed the set, do_smart_update() calls
+update_queue() for each operation which raised a semaphore.  If many
+operations name the same semaphore it is called for every one of them, and
+every call walks all the tasks which sleep on that semaphore.  Only the
+first walk can wake anything: nothing changes the semaphore in between.
+With N such operations and W sleepers that is N * W calls to
+perform_atomic_semop() under sem_lock().
+
+N is limited by SEMOPM in kernel.sem, 500 by default.  But since
+commit 50ec499b9a43 ("sysctl: allow change system v ipc sysctls inside
+ipc namespace") the owner of an IPC namespace can raise SEMOPM as far as
+INT_MAX.  A million operations and ten thousand sleepers is 10^10 calls.
+
+When a semop() has more operations than the default SEMOPM, do what
+do_smart_update() already does after semctl(SETALL): check each semaphore
+of the set once.  That is one pass over the set's semaphores and one look
+at each sleeper.  A semop() with up to 500 operations is handled as
+before.
+
+perform_atomic_semop() and do_smart_wakeup_zero() still look at each
+operation with the lock held, so the hold time remains linear in SEMOPM.
+
+Fixes: 50ec499b9a43 ("sysctl: allow change system v ipc sysctls inside ipc namespace")
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reported-by: Inanna Malick <inanna@recursion.wtf>
+Cc: Alexey Gladkov <legion@kernel.org>
+Cc: Davidlohr Bueso <dave@stgolabs.net>
+Cc: Eric W. Biederman <ebiederm@xmission.com>
+Cc: Manfred Spraul <manfred@colorfullife.com>
+Cc: Yingjie Wang <x-professor@outlook.com>
+---
+The cost is from reading the code; nothing was timed.  Not built or run.
+
+ ipc/sem.c |    7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+--- a/ipc/sem.c~ipc-sem-scan-the-waiters-once-after-a-large-semop
++++ a/ipc/sem.c
+@@ -1057,10 +1057,15 @@ static void do_smart_update(struct sem_a
+ 		/* semaphore array uses the global queue - just process it. */
+ 		otime |= update_queue(sma, -1, wake_q);
+ 	} else {
+-		if (!sops) {
++		if (!sops || nsops > SEMOPM) {
+ 			/*
+ 			 * No sops, thus the modified semaphores are not
+ 			 * known. Check all.
++			 *
++			 * Also check all when a raised SEMOPM permits a
++			 * huge sops array: it can name one semaphore over
++			 * and over, and each time would rescan that
++			 * semaphore's waiters with the array locked.
+ 			 */
+ 			for (i = 0; i < sma->sem_nsems; i++)
+ 				otime |= update_queue(sma, i, wake_q);
+_
