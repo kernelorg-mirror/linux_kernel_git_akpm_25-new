@@ -1,0 +1,99 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: mm/kasan: don't ignore allocation failures when adding the zero shadow
+Date: Wed, 16 Dec 2026 23:50:00 -0800
+
+With fail_page_alloc failing one page table allocation while an fsdax
+namespace was created on an NVDIMM, the probe succeeded and the partition
+scan of the new device then oopsed:
+
+  BUG: unable to handle page fault for address: ffffed1140840000
+
+A device_dax bind and the onlining of a memmap_on_memory block succeed
+under the same failure as well, with no KASAN shadow mapped for the new
+memory.
+
+kasan_add_zero_shadow() maps the zero shadow for memory which
+memremap_pages() and mhp_init_memmap_on_memory() add.  zero_pmd_populate(),
+zero_pud_populate() and zero_p4d_populate() return -ENOMEM when they
+cannot allocate a page table, but their callers ignore what they return.
+Only a failed p4d allocation in kasan_populate_early_shadow() itself
+reaches kasan_add_zero_shadow().  Any other failure leaves a hole in the
+shadow and returns 0.
+
+Check the return values.  kasan_add_zero_shadow() already removes what was
+populated when it gets an error.  Callers at boot are not affected, as
+early_alloc() panics instead of failing.
+
+Fixes: 0207df4fa1a8 ("kernel/memremap, kasan: make ZONE_DEVICE with work with KASAN")
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Andrey Ryabinin <ryabinin.a.a@gmail.com>
+Cc: Alexander Potapenko <glider@google.com>
+Cc: Andrey Konovalov <andreyknvl@gmail.com>
+Cc: Dmitry Vyukov <dvyukov@google.com>
+Cc: Vincenzo Frascino <vincenzo.frascino@arm.com>
+Cc: David Hildenbrand <david@kernel.org>
+---
+Found while testing "mm: various (non-urgent) fixes, part 4":
+https://lore.kernel.org/20261216-fixes_core_4-v1-0-294d43c772ab@kernel.org
+
+Tested on x86_64 under QEMU/KVM with KASAN and a 4G NVDIMM.
+fail_page_alloc failed one allocation below kasan_add_zero_shadow().
+
+Without the patch:
+- A failure in __pmd_alloc(), or in __pud_alloc() with the NVDIMM at 4TB:
+  the device_dax bind succeeds and the shadow of the range stays
+  unmapped.  Onlining a memmap_on_memory block: the same.
+- Creating an fsdax namespace: the oops above, in copy_mc_to_kernel()
+  called from pmem_submit_bio().
+
+With the patch:
+- Each of those fails with -ENOMEM, for example "probe with driver
+  device_dax failed with error -12".  Tried again without the failure it
+  works, the shadow is mapped and /dev/pmem0 can be read.
+- No warning and no KASAN report from: 20 failed binds in a row, a
+  failure after the first page table had been built, 20 failed binds
+  while another task read the kernel page table dump in a loop, and
+  online, offline, online of the memory block after its failed online.
+
+Not tested:
+- The zero_pmd_populate() check.  The callers pass ranges which are
+  aligned to 128MB, so the shadow is aligned to 16MB and no PTE table is
+  allocated.
+- 5-level paging.
+
+ mm/kasan/init.c |    9 ++++++---
+ 1 file changed, 6 insertions(+), 3 deletions(-)
+
+--- a/mm/kasan/init.c~mm-kasan-dont-ignore-allocation-failures-when-adding-the-zero-shadow
++++ a/mm/kasan/init.c
+@@ -173,7 +173,8 @@ static int __ref zero_pud_populate(p4d_t
+ 				pud_populate(&init_mm, pud, p);
+ 			}
+ 		}
+-		zero_pmd_populate(pud, addr, next);
++		if (zero_pmd_populate(pud, addr, next))
++			return -ENOMEM;
+ 	} while (pud++, addr = next, addr != end);
+ 
+ 	return 0;
+@@ -215,7 +216,8 @@ static int __ref zero_p4d_populate(pgd_t
+ 				p4d_populate_kernel(addr, p4d, p);
+ 			}
+ 		}
+-		zero_pud_populate(p4d, addr, next);
++		if (zero_pud_populate(p4d, addr, next))
++			return -ENOMEM;
+ 	} while (p4d++, addr = next, addr != end);
+ 
+ 	return 0;
+@@ -275,7 +277,8 @@ int __ref kasan_populate_early_shadow(co
+ 					early_alloc(PAGE_SIZE, NUMA_NO_NODE));
+ 			}
+ 		}
+-		zero_p4d_populate(pgd, addr, next);
++		if (zero_p4d_populate(pgd, addr, next))
++			return -ENOMEM;
+ 	} while (pgd++, addr = next, addr != end);
+ 
+ 	return 0;
+_

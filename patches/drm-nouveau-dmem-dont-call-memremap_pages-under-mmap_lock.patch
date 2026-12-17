@@ -1,0 +1,251 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: drm/nouveau/dmem: don't call memremap_pages() under mmap_lock
+Date: Thu, 17 Dec 2026 03:45:00 -0800
+
+nouveau_svmm_bind() holds mmap_lock for read across the whole migration.
+When the device has no free page, nouveau_dmem_page_alloc_locked() calls
+nouveau_dmem_chunk_alloc() and that calls memremap_pages(), which takes
+cpu_hotplug_lock.  cpuset takes cpuset_mutex inside cpu_hotplug_lock, and
+mpol_rebind_mm() takes mmap_lock for write inside cpuset_mutex.  So a
+bind, a task moving between cpusets and a CPU going up or down can
+deadlock.
+
+lib/test_hmm.c has the same lock order, and there lockdep reports it:
+
+  WARNING: possible circular locking dependency detected
+
+For nouveau this was found by reading.  Nobody has reported it.
+
+Add the chunk without mmap_lock.  nouveau_dmem_page_alloc_locked() now
+fails when its free list is empty, and nouveau_dmem_migrate_vma() stops
+and tells nouveau_svmm_bind() which kind of chunk is needed.  That drops
+mmap_lock, calls nouveau_dmem_chunk_alloc(), takes mmap_lock again, looks
+the VMA up again and carries on from the step which ran out.  Pages which
+were migrated before that are not selected a second time.
+
+nouveau_dmem_chunk_alloc() no longer takes a page for its caller.  When
+it fails the rest of that VMA is skipped, where before every remaining
+page tried the same allocation again.
+
+Fixes: 1d7f940c3a16 ("drm/nouveau/nouveau/hmm: fix nouveau_dmem_chunk allocations")
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Lyude Paul <lyude.paul@maintainer.cc>
+Cc: Danilo Krummrich <dakr@kernel.org>
+Cc: David Airlie <airlied@gmail.com>
+Cc: Simona Vetter <simona@ffwll.ch>
+Cc: Alistair Popple <apopple@nvidia.com>
+Cc: Balbir Singh <balbirs@nvidia.com>
+Cc: Mika Penttilä <mpenttil@redhat.com>
+---
+Compiled with W=1, CONFIG_DRM_NOUVEAU=m and CONFIG_DRM_NOUVEAU_SVM=y: no
+warnings.  Not run.  I have no hardware for it.
+
+The step which ran out is done again from its start, so the pages of it
+which did get a device page are passed to nouveau_pfns_map() as not
+present the second time and the GPU has to fault them once more.  That is
+at most one 2MB step for each chunk which is added.
+
+This will clash with "[PATCH v19 19/19] drm/nouveau/svm: add support for
+migrate on fault", which changes nouveau_dmem_page_alloc_locked():
+https://lore.kernel.org/20261217044208.3464597-20-mpenttil@redhat.com
+
+ drivers/gpu/drm/nouveau/nouveau_dmem.c |   55 +++++++++++------------
+ drivers/gpu/drm/nouveau/nouveau_dmem.h |    7 ++
+ drivers/gpu/drm/nouveau/nouveau_svm.c  |   15 +++++-
+ 3 files changed, 46 insertions(+), 31 deletions(-)
+
+--- a/drivers/gpu/drm/nouveau/nouveau_dmem.c~drm-nouveau-dmem-dont-call-memremap_pages-under-mmap_lock
++++ a/drivers/gpu/drm/nouveau/nouveau_dmem.c
+@@ -306,9 +306,9 @@ static const struct dev_pagemap_ops nouv
+ 	.folio_split		= nouveau_dmem_folio_split,
+ };
+ 
+-static int
+-nouveau_dmem_chunk_alloc(struct nouveau_drm *drm, struct page **ppage,
+-			 bool is_large)
++/* Calls memremap_pages(), so the caller must not hold mmap_lock. */
++int
++nouveau_dmem_chunk_alloc(struct nouveau_drm *drm, bool is_large)
+ {
+ 	struct nouveau_dmem_chunk *chunk;
+ 	struct resource *res;
+@@ -376,16 +376,6 @@ nouveau_dmem_chunk_alloc(struct nouveau_
+ 		}
+ 	}
+ 
+-	/* Move to next page */
+-	if (is_large) {
+-		*ppage = &drm->dmem->free_folios->page;
+-		drm->dmem->free_folios = (*ppage)->zone_device_data;
+-	} else {
+-		*ppage = drm->dmem->free_pages;
+-		drm->dmem->free_pages = (*ppage)->zone_device_data;
+-	}
+-
+-	chunk->callocated++;
+ 	spin_unlock(&drm->dmem->lock);
+ 
+ 	NV_INFO(drm, "DMEM: registered %ldMB of %sdevice memory %lx %lx\n",
+@@ -410,7 +400,6 @@ nouveau_dmem_page_alloc_locked(struct no
+ 	struct nouveau_dmem_chunk *chunk;
+ 	struct page *page = NULL;
+ 	struct folio *folio = NULL;
+-	int ret;
+ 	unsigned int order = 0;
+ 
+ 	spin_lock(&drm->dmem->lock);
+@@ -431,12 +420,7 @@ nouveau_dmem_page_alloc_locked(struct no
+ 		folio = page_folio(page);
+ 	} else {
+ 		spin_unlock(&drm->dmem->lock);
+-		ret = nouveau_dmem_chunk_alloc(drm, &page, is_large);
+-		if (ret)
+-			return NULL;
+-		folio = page_folio(page);
+-		if (is_large)
+-			order = ilog2(DMEM_CHUNK_NPAGES);
++		return NULL;
+ 	}
+ 
+ 	zone_device_folio_init(folio, page_pgmap(folio_page(folio, 0)), order);
+@@ -740,7 +724,7 @@ nouveau_dmem_init(struct nouveau_drm *dr
+ 
+ static unsigned long nouveau_dmem_migrate_copy_one(struct nouveau_drm *drm,
+ 		struct nouveau_svmm *svmm, unsigned long src,
+-		struct nouveau_dmem_dma_info *dma_info, u64 *pfn)
++		struct nouveau_dmem_dma_info *dma_info, u64 *pfn, int *grow)
+ {
+ 	struct device *dev = drm->dev->dev;
+ 	struct page *dpage, *spage;
+@@ -754,8 +738,11 @@ static unsigned long nouveau_dmem_migrat
+ 
+ 	is_large = src & MIGRATE_PFN_COMPOUND;
+ 	dpage = nouveau_dmem_page_alloc_locked(drm, is_large);
+-	if (!dpage)
++	if (!dpage) {
++		*grow = is_large ? NOUVEAU_DMEM_GROW_LARGE :
++				   NOUVEAU_DMEM_GROW_SMALL;
+ 		goto out;
++	}
+ 
+ 	paddr = nouveau_dmem_page_addr(dpage);
+ 	if (spage) {
+@@ -796,7 +783,7 @@ out:
+ 
+ static void nouveau_dmem_migrate_chunk(struct nouveau_drm *drm,
+ 		struct nouveau_svmm *svmm, struct migrate_vma *args,
+-		struct nouveau_dmem_dma_info *dma_info, u64 *pfns)
++		struct nouveau_dmem_dma_info *dma_info, u64 *pfns, int *grow)
+ {
+ 	struct nouveau_fence *fence;
+ 	unsigned long addr = args->start, nr_dma = 0, i;
+@@ -806,7 +793,8 @@ static void nouveau_dmem_migrate_chunk(s
+ 		struct folio *folio;
+ 
+ 		args->dst[i] = nouveau_dmem_migrate_copy_one(drm, svmm,
+-				args->src[i], dma_info + nr_dma, pfns + i);
++				args->src[i], dma_info + nr_dma, pfns + i,
++				grow);
+ 		if (!args->dst[i]) {
+ 			i++;
+ 			addr += PAGE_SIZE;
+@@ -832,18 +820,23 @@ static void nouveau_dmem_migrate_chunk(s
+ 	migrate_vma_finalize(args);
+ }
+ 
++/*
++ * Returns NOUVEAU_DMEM_GROW_SMALL or NOUVEAU_DMEM_GROW_LARGE when there was no
++ * free device page for a part of the range.  *start is then where to carry on
++ * from, once nouveau_dmem_chunk_alloc() has added a chunk of that kind.
++ */
+ int
+ nouveau_dmem_migrate_vma(struct nouveau_drm *drm,
+ 			 struct nouveau_svmm *svmm,
+ 			 struct vm_area_struct *vma,
+-			 unsigned long start,
++			 unsigned long *start,
+ 			 unsigned long end)
+ {
+-	unsigned long npages = (end - start) >> PAGE_SHIFT;
++	unsigned long npages = (end - *start) >> PAGE_SHIFT;
+ 	unsigned long max = npages;
+ 	struct migrate_vma args = {
+ 		.vma		= vma,
+-		.start		= start,
++		.start		= *start,
+ 		.pgmap_owner	= drm->dev,
+ 		.flags		= MIGRATE_VMA_SELECT_SYSTEM
+ 				  | MIGRATE_VMA_SELECT_COMPOUND,
+@@ -851,6 +844,7 @@ nouveau_dmem_migrate_vma(struct nouveau_
+ 	unsigned long i;
+ 	u64 *pfns;
+ 	int ret = -ENOMEM;
++	int grow = 0;
+ 	struct nouveau_dmem_dma_info *dma_info;
+ 
+ 	if (drm->dmem == NULL) {
+@@ -889,7 +883,12 @@ nouveau_dmem_migrate_vma(struct nouveau_
+ 
+ 		if (args.cpages)
+ 			nouveau_dmem_migrate_chunk(drm, svmm, &args, dma_info,
+-						   pfns);
++						   pfns, &grow);
++		if (grow) {
++			*start = args.start;
++			ret = grow;
++			goto out_free_pfns;
++		}
+ 		args.start = args.end;
+ 	}
+ 
+--- a/drivers/gpu/drm/nouveau/nouveau_dmem.h~drm-nouveau-dmem-dont-call-memremap_pages-under-mmap_lock
++++ a/drivers/gpu/drm/nouveau/nouveau_dmem.h
+@@ -34,10 +34,15 @@ void nouveau_dmem_fini(struct nouveau_dr
+ void nouveau_dmem_suspend(struct nouveau_drm *);
+ void nouveau_dmem_resume(struct nouveau_drm *);
+ 
++/* Returned by nouveau_dmem_migrate_vma(): the kind of chunk which is needed */
++#define NOUVEAU_DMEM_GROW_SMALL	1
++#define NOUVEAU_DMEM_GROW_LARGE	2
++
++int nouveau_dmem_chunk_alloc(struct nouveau_drm *drm, bool is_large);
+ int nouveau_dmem_migrate_vma(struct nouveau_drm *drm,
+ 			     struct nouveau_svmm *svmm,
+ 			     struct vm_area_struct *vma,
+-			     unsigned long start,
++			     unsigned long *start,
+ 			     unsigned long end);
+ unsigned long nouveau_dmem_page_addr(struct page *page);
+ 
+--- a/drivers/gpu/drm/nouveau/nouveau_svm.c~drm-nouveau-dmem-dont-call-memremap_pages-under-mmap_lock
++++ a/drivers/gpu/drm/nouveau/nouveau_svm.c
+@@ -175,6 +175,7 @@ nouveau_svmm_bind(struct drm_device *dev
+ 	for (addr = args->va_start, end = args->va_end; addr < end;) {
+ 		struct vm_area_struct *vma;
+ 		unsigned long next;
++		int ret;
+ 
+ 		vma = find_vma_intersection(mm, addr, end);
+ 		if (!vma)
+@@ -183,8 +184,18 @@ nouveau_svmm_bind(struct drm_device *dev
+ 		addr = max(addr, vma->vm_start);
+ 		next = min(vma->vm_end, end);
+ 		/* This is a best effort so we ignore errors */
+-		nouveau_dmem_migrate_vma(cli->drm, cli->svm.svmm, vma, addr,
+-					 next);
++		ret = nouveau_dmem_migrate_vma(cli->drm, cli->svm.svmm, vma,
++					       &addr, next);
++		if (ret > 0) {
++			bool is_large = ret == NOUVEAU_DMEM_GROW_LARGE;
++
++			mmap_read_unlock(mm);
++			ret = nouveau_dmem_chunk_alloc(cli->drm, is_large);
++			mmap_read_lock(mm);
++			/* The VMA may be gone: look it up again from addr. */
++			if (!ret)
++				continue;
++		}
+ 		addr = next;
+ 	}
+ 
+_

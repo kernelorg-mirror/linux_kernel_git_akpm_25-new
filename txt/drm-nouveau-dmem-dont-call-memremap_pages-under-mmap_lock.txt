@@ -1,0 +1,49 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: drm/nouveau/dmem: don't call memremap_pages() under mmap_lock
+Date: Thu, 17 Dec 2026 03:45:00 -0800
+
+nouveau_svmm_bind() holds mmap_lock for read across the whole migration.
+When the device has no free page, nouveau_dmem_page_alloc_locked() calls
+nouveau_dmem_chunk_alloc() and that calls memremap_pages(), which takes
+cpu_hotplug_lock.  cpuset takes cpuset_mutex inside cpu_hotplug_lock, and
+mpol_rebind_mm() takes mmap_lock for write inside cpuset_mutex.  So a
+bind, a task moving between cpusets and a CPU going up or down can
+deadlock.
+
+lib/test_hmm.c has the same lock order, and there lockdep reports it:
+
+  WARNING: possible circular locking dependency detected
+
+For nouveau this was found by reading.  Nobody has reported it.
+
+Add the chunk without mmap_lock.  nouveau_dmem_page_alloc_locked() now
+fails when its free list is empty, and nouveau_dmem_migrate_vma() stops
+and tells nouveau_svmm_bind() which kind of chunk is needed.  That drops
+mmap_lock, calls nouveau_dmem_chunk_alloc(), takes mmap_lock again, looks
+the VMA up again and carries on from the step which ran out.  Pages which
+were migrated before that are not selected a second time.
+
+nouveau_dmem_chunk_alloc() no longer takes a page for its caller.  When
+it fails the rest of that VMA is skipped, where before every remaining
+page tried the same allocation again.
+
+Fixes: 1d7f940c3a16 ("drm/nouveau/nouveau/hmm: fix nouveau_dmem_chunk allocations")
+Cc: Lyude Paul <lyude.paul@maintainer.cc>
+Cc: Danilo Krummrich <dakr@kernel.org>
+Cc: David Airlie <airlied@gmail.com>
+Cc: Simona Vetter <simona@ffwll.ch>
+Cc: Alistair Popple <apopple@nvidia.com>
+Cc: Balbir Singh <balbirs@nvidia.com>
+Cc: Mika Penttilä <mpenttil@redhat.com>
+---
+Compiled with W=1, CONFIG_DRM_NOUVEAU=m and CONFIG_DRM_NOUVEAU_SVM=y: no
+warnings.  Not run.  I have no hardware for it.
+
+The step which ran out is done again from its start, so the pages of it
+which did get a device page are passed to nouveau_pfns_map() as not
+present the second time and the GPU has to fault them once more.  That is
+at most one 2MB step for each chunk which is added.
+
+This will clash with "[PATCH v19 19/19] drm/nouveau/svm: add support for
+migrate on fault", which changes nouveau_dmem_page_alloc_locked():
+https://lore.kernel.org/20261217044208.3464597-20-mpenttil@redhat.com

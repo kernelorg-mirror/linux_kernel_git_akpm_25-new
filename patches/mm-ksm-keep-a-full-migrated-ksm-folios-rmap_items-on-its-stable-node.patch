@@ -1,0 +1,93 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: mm/ksm: keep a full migrated KSM folio's rmap_items on its stable node
+Date: Wed, 16 Dec 2026 23:50:00 -0800
+
+With merge_across_nodes=0 and max_page_sharing=2, map six identical pages,
+three on each of two nodes.  ksmd merges two of them on each node.  Move
+node 1's KSM folio to node 0 with move_pages(MPOL_MF_MOVE_ALL).  A few
+scans later that folio is mapped three times: pages_shared=2,
+pages_sharing=3.
+
+When ksmd finds a KSM folio on the wrong node, cmp_and_merge_page() puts
+its stable node on migrate_nodes and stable_tree_search() links it into
+the new node's tree.  If the folio is at the sharing limit,
+stable_tree_search() then returns NULL.  cmp_and_merge_page() takes that
+to mean "not in the stable tree": it removes the rmap_item from the stable
+node and tries the unstable tree, although the page table still maps the
+KSM folio.
+
+Until ksmd comes back to that address, an rmap walk of the KSM folio does
+not find this mapping: with ksmd held up at that point, move_pages() of
+the folio fails with -EAGAIN.  Meanwhile ksmd merges another identical
+page into the folio, through the stable tree (the stable node has room
+again) or through the unstable tree.  The removed rmap_item is added back
+later with max_page_sharing_bypass, which takes the folio over the limit.
+
+Leave the rmap_item where it is: the stable node is now in the tree and
+the rmap_item is already on it.
+
+Fixes: 2c653d0ee2ae ("ksm: introduce ksm_max_page_sharing per page deduplication limit")
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Xu Xin <xu.xin@linux.dev>
+Cc: Andrea Arcangeli <aarcange@redhat.com>
+Cc: Hugh Dickins <hughd@google.com>
+---
+Found while testing "mm: various (non-urgent) fixes, part 4":
+https://lore.kernel.org/20261216-fixes_core_4-v1-0-294d43c772ab@kernel.org
+
+Tested on x86_64 under QEMU/KVM with KASAN, two NUMA nodes,
+merge_across_nodes=0 and max_page_sharing=2.
+
+Without the patch:
+- After six scans the folio is mapped three times: /proc/kpagecount 3,
+  pages_shared=2, pages_sharing=3.  2 of 2 runs.
+- With a 5 second delay added to ksmd just after stable_tree_search()
+  returned NULL for the full folio, move_pages() of the folio returns
+  -EAGAIN for the page and it stays on its node.
+
+With the patch:
+- The folio is mapped twice and pages_sharing=2.  The same move_pages()
+  moves it.  159 repeats in 30 seconds: never over the limit.
+- ksm_functional_tests: 10 of 10 pass.  ksm_tests -N -m 0, -M, -U and -Z
+  pass.
+- Unmerging everything (run=2), MADV_UNMERGEABLE and munmap() while ksmd
+  sits in that delay: all counters go back to 0, no KASAN report.
+
+Still over the limit with the patch: when alloc_stable_node_chain() fails
+in stable_tree_search() (failslab), the stable node stays on
+migrate_nodes, the rmap_item is removed in the same way and the folio
+ends up mapped three times.  The same NULL return with the tree's
+duplicate full and the migrated folio mapped once did not go over the
+limit.
+
+From reading, not seen: when the unstable tree holds an identical page,
+try_to_merge_two_pages() is called with the KSM folio as the page to
+turn into a KSM page, and try_to_merge_one_page() resets its stable node
+to NULL.  The old stable node, with the other mappings' rmap_items, is
+then pruned as stale.
+
+Not reached in testing: stable_tree_search() returning NULL after it
+replaced a stale node in the tree, as opposed to inserting into it.
+
+ mm/ksm.c |    8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+--- a/mm/ksm.c~mm-ksm-keep-a-full-migrated-ksm-folios-rmap_items-on-its-stable-node
++++ a/mm/ksm.c
+@@ -2341,6 +2341,14 @@ static void cmp_and_merge_page(struct pa
+ 		folio_put(kfolio);
+ 		return;
+ 	}
++	/*
++	 * stable_tree_search() also returns NULL after it moved the stable
++	 * node of a migrated KSM folio which is at the sharing limit into the
++	 * tree.  The rmap_item is already on that node.
++	 */
++	if (!kfolio && stable_node && stable_node->head != &migrate_nodes &&
++	    rmap_item->head == stable_node)
++		return;
+ 
+ 	remove_rmap_item_from_tree(rmap_item);
+ 
+_

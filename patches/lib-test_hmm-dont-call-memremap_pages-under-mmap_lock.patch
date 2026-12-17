@@ -1,0 +1,223 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: lib/test_hmm: don't call memremap_pages() under mmap_lock
+Date: Thu, 17 Dec 2026 07:35:00 -0800
+
+hmm-tests on a lockdep kernel gets, at the first migration which needs a
+new chunk of device memory after cpuset.mems of a cgroup which holds a
+task was changed:
+
+  WARNING: possible circular locking dependency detected
+  &mdevice->devmem_lock --> cpuset_mutex --> &mm->mmap_lock
+
+The deadlock is real.  With a delay added to dmirror_allocate_chunk(), a
+write to cpuset.mems and a CPU going offline during a migration never
+finish, and neither does the migration.
+
+dmirror_migrate_to_device() holds mmap_lock for read while
+dmirror_devmem_alloc_page() calls dmirror_allocate_chunk().  That takes
+devmem_lock and calls memremap_pages(), which takes cpu_hotplug_lock.
+cpuset takes cpuset_mutex inside cpu_hotplug_lock, and mpol_rebind_mm()
+takes mmap_lock for write inside cpuset_mutex.
+
+Add the chunks before mmap_lock is taken.  dmirror_migrate_to_device() now
+takes mmap_lock for each PMD-sized step.  Before each step
+dmirror_devmem_reserve() makes sure that PTRS_PER_PTE small pages and one
+large folio are free, which is the most that a step uses.  migration_lock
+keeps other migrations away from them.  A coherent device has one chunk
+at a fixed address: for it dmirror_devmem_reserve() only adds that chunk
+back when HMM_DMIRROR_RELEASE has removed it.  dmirror_devmem_alloc_page()
+no longer adds a chunk, so dmirror_allocate_chunk() loses an argument.
+
+Fixes: b2ef9f5a5cb3 ("mm/hmm/test: add selftest driver for HMM")
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Jason Gunthorpe <jgg@ziepe.ca>
+Cc: Leon Romanovsky <leon@kernel.org>
+Cc: Alistair Popple <apopple@nvidia.com>
+Cc: Balbir Singh <balbirs@nvidia.com>
+Cc: David Hildenbrand <david@kernel.org>
+---
+Found while testing "mm: various (non-urgent) fixes, part 4":
+https://lore.kernel.org/20261216-fixes_core_4-v1-0-294d43c772ab@kernel.org
+
+Andrey Mokrushin has posted a fix for the same lockdep report, which
+keeps adding chunks on demand and retries after dropping mmap_lock:
+https://lore.kernel.org/20261215101408.79581-1-a.mokrushin@ideco.ru
+
+Tested on x86_64 under QEMU/KVM with lockdep and KASAN, with two private
+and two coherent devices.
+
+Without the patch:
+- hmm-tests after a cpuset.mems change: the lockdep report above.
+- With a 10 second delay added to dmirror_allocate_chunk(): the hang
+  described above.  The hung task detector shows the cpuset.mems writer
+  in mpol_rebind_mm(), waiting for the mmap_lock which the migrating
+  task holds for read.
+- Migrating a THP to a coherent device: "Conflicting mapping in same
+  section", WARNING at mm/memremap.c:158.
+
+With the patch:
+- hmm-tests: no lockdep report and no memremap warning.  One test fails
+  ("not ok 69"), as it does without the patch.
+- With the same delay the chunk is added without mmap_lock.  The
+  cpuset.mems write and the CPU offline complete during the delay and
+  the migration moves its 1024 pages with good data.
+- Migrating a THP to a coherent device: no warning, 512 pages migrated.
+- 30 seconds of release and migrate against cpuset.mems changes and CPU
+  offline/online: no hang, no lockdep report.
+- munmap(), mprotect(PROT_NONE) or a hugetlb mapping put over the second
+  2MB between two steps: the migration returns -EINVAL with the first
+  2MB on the device, and a release frees everything.
+- Each allocation under dmirror_allocate_chunk() failed in turn with
+  failslab: the ioctl returns -ENOENT, nothing is migrated, no crash.
+- With exactly 512 small pages free a step adds no chunk.  With 511 it
+  adds one.
+
+Changes which a reviewer may ask about:
+- The first migration to a private device now adds a chunk for large
+  folios even when no THP is migrated.
+- A coherent device is not given a second chunk.  Its one chunk is at
+  spm_addr_dev0 or spm_addr_dev1, so a second dmirror_allocate_chunk()
+  could only fail in pagemap_range() with the "Conflicting mapping"
+  warning.  Migrating a THP to a coherent device used to try that.
+
+Seen in lib/test_hmm.c during this testing, with and without the patch,
+and not fixed here:
+- A close() of the device while two other tasks migrate in a loop oopsed
+  once in dmirror_device_evict_chunk().
+- When a THP is migrated and both chunk allocations fail, or a coherent
+  device is full, dmirror_migrate_alloc_and_copy() passes NULL to
+  BACKING_PAGE().
+
+nouveau has the same lock order.  "drm/nouveau/dmem: don't call
+memremap_pages() under mmap_lock" is for that.
+
+ lib/test_hmm.c |   71 +++++++++++++++++++++++++++--------------------
+ 1 file changed, 42 insertions(+), 29 deletions(-)
+
+--- a/lib/test_hmm.c~lib-test_hmm-dont-call-memremap_pages-under-mmap_lock
++++ a/lib/test_hmm.c
+@@ -663,8 +663,7 @@ fini:
+ 	return ret;
+ }
+ 
+-static int dmirror_allocate_chunk(struct dmirror_device *mdevice,
+-				  struct page **ppage, bool is_large)
++static int dmirror_allocate_chunk(struct dmirror_device *mdevice, bool is_large)
+ {
+ 	struct dmirror_chunk *devmem;
+ 	struct resource *res = NULL;
+@@ -759,30 +758,9 @@ static int dmirror_allocate_chunk(struct
+ 		mdevice->free_pages = page;
+ 		pfn++;
+ 	}
+-
+-	ret = 0;
+-	if (ppage) {
+-		if (is_large) {
+-			if (!mdevice->free_folios) {
+-				ret = -ENOMEM;
+-				goto err_unlock;
+-			}
+-			*ppage = folio_page(mdevice->free_folios, 0);
+-			mdevice->free_folios = (*ppage)->zone_device_data;
+-			mdevice->calloc += HPAGE_PMD_NR;
+-		} else if (mdevice->free_pages) {
+-			*ppage = mdevice->free_pages;
+-			mdevice->free_pages = (*ppage)->zone_device_data;
+-			mdevice->calloc++;
+-		} else {
+-			ret = -ENOMEM;
+-			goto err_unlock;
+-		}
+-	}
+-err_unlock:
+ 	spin_unlock(&mdevice->lock);
+ 
+-	return ret;
++	return 0;
+ 
+ err_release:
+ 	mutex_unlock(&mdevice->devmem_lock);
+@@ -795,6 +773,41 @@ err_devmem:
+ 	return ret;
+ }
+ 
++/*
++ * dmirror_allocate_chunk() calls memremap_pages(), which takes
++ * cpu_hotplug_lock, so it cannot be called under mmap_lock.  Before
++ * mmap_lock is taken, add the chunks which migrating one PMD's worth of
++ * pages can need: PTRS_PER_PTE small pages and one large folio.
++ */
++static void dmirror_devmem_reserve(struct dmirror_device *mdevice)
++{
++	unsigned long nr_pages = 0;
++	struct page *page;
++	bool no_folios;
++
++	/*
++	 * A coherent device has one chunk at a fixed address.
++	 * HMM_DMIRROR_RELEASE may have removed it.
++	 */
++	if (!dmirror_is_private_zone(mdevice)) {
++		if (!mdevice->devmem_count)
++			dmirror_allocate_chunk(mdevice, false);
++		return;
++	}
++
++	spin_lock(&mdevice->lock);
++	for (page = mdevice->free_pages; page && nr_pages < PTRS_PER_PTE;
++	     page = page->zone_device_data)
++		nr_pages++;
++	no_folios = !mdevice->free_folios;
++	spin_unlock(&mdevice->lock);
++
++	if (nr_pages < PTRS_PER_PTE)
++		dmirror_allocate_chunk(mdevice, false);
++	if (no_folios)
++		dmirror_allocate_chunk(mdevice, true);
++}
++
+ static struct page *dmirror_devmem_alloc_page(struct dmirror *dmirror,
+ 					      bool is_large)
+ {
+@@ -828,8 +841,7 @@ static struct page *dmirror_devmem_alloc
+ 		spin_unlock(&mdevice->lock);
+ 	} else {
+ 		spin_unlock(&mdevice->lock);
+-		if (dmirror_allocate_chunk(mdevice, &dpage, is_large))
+-			goto error;
++		goto error;
+ 	}
+ 
+ 	if (rpage && order)
+@@ -1326,8 +1338,9 @@ static int dmirror_migrate_to_device(str
+ 				 GFP_KERNEL | __GFP_NOFAIL);
+ 
+ 	ret = 0;
+-	mmap_read_lock(mm);
+ 	for (addr = start; addr < end; addr = next) {
++		dmirror_devmem_reserve(dmirror->mdevice);
++		mmap_read_lock(mm);
+ 		vma = vma_lookup(mm, addr);
+ 		if (!vma || !vma_test(vma, VMA_READ_BIT)) {
+ 			ret = -EINVAL;
+@@ -1354,8 +1367,8 @@ static int dmirror_migrate_to_device(str
+ 		migrate_vma_pages(&args);
+ 		dmirror_migrate_finalize_and_map(&args, dmirror);
+ 		migrate_vma_finalize(&args);
++		mmap_read_unlock(mm);
+ 	}
+-	mmap_read_unlock(mm);
+ 	mmput(mm);
+ 
+ 	/*
+@@ -1899,7 +1912,7 @@ static int dmirror_device_init(struct dm
+ 		goto put_device;
+ 
+ 	/* Build a list of free ZONE_DEVICE struct pages */
+-	ret = dmirror_allocate_chunk(mdevice, NULL, false);
++	ret = dmirror_allocate_chunk(mdevice, false);
+ 	if (ret)
+ 		goto put_device;
+ 
+_
