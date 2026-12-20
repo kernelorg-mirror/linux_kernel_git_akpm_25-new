@@ -1,0 +1,105 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: mm/memcontrol: keep exact page counts for dirty throttling
+Date: Sat, 19 Dec 2026 01:50:00 -0800
+
+A task writing in a memcg can be stalled for one to four seconds by dirty
+throttling which acts on page counts that are seconds out of date.
+Viacheslav Dubeyko measured one fio run in 20 dropping from 11GB/s to
+0.94GB/s: the memcg's dirty count sat at 117956 pages for two seconds
+while the writer's own wb had at most 37 dirty pages [1].  In the tests
+below, without this patch, a 1M append after fdatasync() took up to a
+second in 15 of 42 tries, and one sysbench oltp_write_only run in five
+fell from 70000 to 43000 transactions per second.
+
+This patch removes those stalls.  It also changes behaviour: a memcg's
+dirty limit is applied all the time.  Today a burst of writes usually
+ends before the counts catch up, and is not throttled.  With this patch
+a writer which takes its memcg over the limit is throttled at once.
+
+mem_cgroup_wb_stats() gives balance_dirty_pages() the memcg's file, dirty
+and writeback page counts from rstat.  Since commit d9b3ce8769e3 ("mm:
+writeback: ratelimit stat flush from mem_cgroup_wb_stats") only the
+two-second periodic flush refreshes them, because flushing on each call
+made a Postgres workload regress [2].  The global domain reads vmstat and
+each wb reads percpu counters, which are never out by more than a batch
+per CPU.  Only the memcg domain is fed from counts whose error has no
+bound.
+
+Count a memcg's file, dirty and writeback pages separately for this.  The
+counts are updated in each ancestor where the rstat counts are updated,
+in the per-cpu structure which memcg_rstat_updated() already walks, and
+mem_cgroup_wb_stats() sums them over the CPUs.  It no longer flushes
+rstat.  This is how it worked from commit 0b3d6e6f2dd0 ("mm: writeback:
+use exact memcg dirty counts") until the switch to rstat.
+
+All three counts have to be current.  The dirty limit is computed from
+the file count, so a current dirty count read against an old file count
+looks over the limit while the page cache is growing.
+
+Measured on 64 CPUs with XFS on a RAM disk, which writeback fills at
+about 4GB/s.  A memcg of 512M has a dirty limit of 100M.
+
+Stalls                                         without       with
+  1M append after fdatasync(), over 100ms      15 of 42      0 of 42
+  same, memcg dirty limit of 4M                 9 of 28      0 of 28
+  fio 2G write at --rate=1g, longest stall         4.0s         none
+  oltp_write_only, TPS, slowest of 5 runs         43051        66756
+  oltp_write_only, TPS, median                    70175        68695
+
+Throughput
+  fio 2G sequential write, new 512M memcg       6.3GB/s      3.4GB/s
+  same, 4G memcg                            4.4-5.9GB/s  4.6-5.9GB/s
+  same, file left by a removed memcg            6.4GB/s      1.4GB/s
+  64 random 4k writers in a 2G memcg, IOPS    3.9M-4.7M    1.4M-2.0M
+  64 memcgs, one writer each, IOPS            2.8M-3.0M    2.0M-2.7M
+
+The sequential writer in a 512M memcg now runs near the speed of
+writeback.  On the file left by a removed memcg it waits for dirty pages
+which still belong to that memcg's wb, the problem which "writeback: let
+foreign flushes reach dying cgwbs" [3] addresses.  The 64 writers in one
+memcg spend their time asleep in balance_dirty_pages(): 67 to 99 CPU
+seconds in a 15 second run, against 550 to 700.  The 64 memcgs ran with
+vm.dirty_bytes at 16M.  A disk slower than the writers was not measured.
+
+The patch in [1] flushes rstat before the first sleep of a
+balance_dirty_pages() call instead.  In these tests it keeps the
+unthrottled throughput and removes the stalls of the first row, but 4
+of 14 appends still took over 100ms in the second.
+
+The cost is one per-cpu add per memcg level for each change to these
+counts, and a read of one cacheline per possible CPU in each
+mem_cgroup_wb_stats() call.  16 tasks reading 8G through a 1G memcg used
+4.27 CPU seconds with the patch and 4.28 without.  With 64 writers in
+one memcg mem_cgroup_wb_stats() is 1.8% of the CPU time.
+
+Link: https://lore.kernel.org/20261218220842.97513-1-vdubeyko@coreweave.com [1]
+Link: https://lore.kernel.org/20240118184235.618164-1-shakeelb@google.com [2]
+Link: https://lore.kernel.org/20261015-wb-dying-cgwb-flush-v7-0-9278d9ebaf5d@honeycomb.io [3]
+Fixes: d9b3ce8769e3 ("mm: writeback: ratelimit stat flush from mem_cgroup_wb_stats")
+Reported-by: Viacheslav Dubeyko <vdubeyko@coreweave.com>
+Cc: Jan Kara <jack@suse.cz>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Kendall Clark <k@pentad.ai>
+Cc: Liz Fong-Jones <lizf@honeycomb.io>
+Cc: "Matthew Wilcox (Oracle)" <willy@infradead.org>
+Cc: Michal Hocko <mhocko@kernel.org>
+Cc: Muchun Song <muchun.song@linux.dev>
+Cc: Roman Gushchin <roman.gushchin@linux.dev>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Tejun Heo <tj@kernel.org>
+---
+Tested on x86_64: builds with no warning.  With KASAN and lockdep the new
+counts equalled rstat's after a forced flush in 42 of 42 checks
+(dirtying, writeback in flight, truncation, reclaim, migration, CPU
+offline, rmdir with dirty pages, six levels of memcg, MGLRU on and off)
+and there was no kernel report.
+
+Not tested: other architectures, PREEMPT_RT, a disk slower than the
+writers.
+
+Not established: why the 64 writers in one memcg lose half their IOPS.
+In that test the wb wrote as fast as the writers dirtied with and
+without the patch, so the speed of writeback did not set the rate.
+
+With [3] and one more writeback patch applied, the removed-memcg row was
+4.3GB/s.  This patch with [3] alone was not measured.
