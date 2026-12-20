@@ -1,0 +1,57 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: mm/memcontrol: start and wait for writeback in memory.high writes
+Date: Sun, 20 Dec 2026 07:37:07 -0800
+
+memory_high_write() gives up after 16 reclaim calls that free nothing.
+When the usage is mostly dirty page cache these pass long before any
+writeback completes, and the write returns with the usage still above the
+new memory.high, so the memcg's tasks are throttled in their charge path
+instead.  Michal Hocko asked about this when the retries were added [1]:
+"if this is really about dirty memory then we should probably be more
+pro-active in flushing it".
+
+Start and wait for writeback the way memory_max_write() now does.  A write
+without O_NONBLOCK can now take up to about 15s longer while writeback
+completes.
+
+Link: https://lore.kernel.org/20191023065949.GD754@dhcp22.suse.cz [1]
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Michal Hocko <mhocko@kernel.org>
+Cc: Roman Gushchin <roman.gushchin@linux.dev>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+---
+Tested with 400M dirty and 600M anon, memory.high 800M: the write
+returned after 9.6s with usage at the limit and no kills.
+
+ mm/memcontrol.c |   10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+--- a/mm/memcontrol.c~mm-memcontrol-start-and-wait-for-writeback-in-memoryhigh-writes
++++ a/mm/memcontrol.c
+@@ -5151,6 +5151,7 @@ static ssize_t memory_high_write(struct
+ {
+ 	struct mem_cgroup *memcg = mem_cgroup_from_css(of_css(of));
+ 	unsigned int nr_retries = MAX_RECLAIM_RETRIES;
++	unsigned long next_retry = jiffies;
+ 	bool drained = false;
+ 	unsigned long high;
+ 	int err;
+@@ -5189,9 +5190,14 @@ static ssize_t memory_high_write(struct
+ 		}
+ 
+ 		reclaimed = try_to_free_mem_cgroup_pages(memcg, nr_pages - high,
+-					GFP_KERNEL, MEMCG_RECLAIM_MAY_SWAP, NULL);
++					GFP_KERNEL, MEMCG_RECLAIM_MAY_SWAP |
++					MEMCG_RECLAIM_NO_WAKE_FLUSHERS, NULL);
+ 
+-		if (!reclaimed && !nr_retries--)
++		if (reclaimed)
++			nr_retries = MAX_RECLAIM_RETRIES;
++		else if (memcg_limit_wait_writeback(memcg, nr_pages - high,
++						    &next_retry) &&
++			 !nr_retries--)
+ 			break;
+ 	}
+ out:
+_

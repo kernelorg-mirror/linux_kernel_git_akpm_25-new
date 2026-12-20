@@ -1,0 +1,57 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: mm/memcontrol: start and wait for writeback before memory.max OOM
+Date: Sun, 20 Dec 2026 07:37:07 -0800
+
+Patch series "mm/memcg: wait for writeback when shrinking memory.max and
+memory.high".
+
+Lowering memory.max below a memcg's dirty page cache OOM-kills its tasks
+while that cache is still being written back, and lowering memory.high
+gives up with the usage far above the new limit.  Reclaim skips dirty and
+writeback folios and cgroup2 does not wait for them, so the 16 failed
+reclaim calls the two write handlers allow pass in about 30ms.  Nobody
+starts the writeback either, because the task writing the limit dirties
+nothing.  Michal Hocko asked for this when the memory.high retries were
+added [1]: "if this is really about dirty memory then we should probably
+be more pro-active in flushing it".
+
+With the patches, 64 stopped writers holding 2.1G of dirty cache on a
+20 MB/s disk no longer get killed when memory.max goes to 1G (64 kills
+-> 0), and 400M of dirty cache under an 800M limit is no longer killed
+after 0.03s (the write now takes 12s, the time the disk needs).
+
+Link: https://lore.kernel.org/20191023065949.GD754@dhcp22.suse.cz [1]
+Fixes: b6e6edcfa405 ("mm: memcontrol: reclaim and OOM kill when shrinking memory.max below usage")
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Michal Hocko <mhocko@kernel.org>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: <stable@vger.kernel.org>
+This patch (of 2):
+Lowering memory.max below a memcg's dirty page cache OOM-kills tasks
+while that cache is being written back: with 64 writers stopped holding
+2.1G of mostly dirty cache on a 20 MB/s disk, "echo 1G > memory.max"
+killed between 4 and 64 of them.
+cgroup2 reclaim does not wait for writeback, so the 16 failed reclaim
+calls memory_max_write() allows pass in about 30ms, long before the first
+writeback completes.
+Restore the count when reclaim makes progress.  If dirty and writeback
+pages could bring the usage down to the limit, queue writeback of the
+shortfall plus 25% on the memcg's own wbs rather than waking every
+flusher, sleep until writeback completes, and count a failure at most
+once a second: OOM then takes about 15s without progress.
+---
+Tested with 64 CPUs, two NUMA nodes, cgroup2 and XFS, without and with the
+patch:
+- 64 stopped writers, 1.4G dirty on a 20 MB/s disk, memory.max 1G:
+  64 kills in 3.7s without; 0 kills with, the write takes 35s (the time
+  the disk needs).  The same with MGLRU: 64 kills, then 0.
+- 400M dirty and 600M anon in a memcg, memory.max 800M: killed after 0.03s
+  without; with, 0 kills and the write takes 12s.  The work queued was
+  66647 pages for an excess of about 54000 and wrote 67584.
+- Anon which cannot be reclaimed is still killed after 0.01s; dirty pages
+  that cannot be written (io.max 4096 B/s) are killed after 22s.
+- The same runs with KASAN, lockdep and failslab on the new work
+  allocation (once and always): no reports, 0 kills.
+- memory.max written while other writers keep dirtying can still OOM-kill
+  through try_charge_memcg(), which is not changed.
+Not tested: cgroup v1, other architectures.

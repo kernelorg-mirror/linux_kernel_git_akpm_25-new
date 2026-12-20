@@ -1,0 +1,79 @@
+From: Sasha Levin <sashal@kernel.org>
+Subject: ocfs2/dlm: fix lock order inversion in dlm_reset_mleres_owner()
+Date: Sat, 19 Dec 2026 18:50:49 -0500
+
+dlm_clean_master_list() calls dlm_reset_mleres_owner() with
+dlm->master_lock held, and the __dlm_lookup_lockres() there takes
+res->spinlock to test DLM_LOCK_RES_DROPPING_REF.  The documented order,
+which dlm_master_request_handler() follows, is res->spinlock before
+dlm->master_lock.  When a node dies during a lockres migration, lockdep on
+a node that holds the lockres can report a circular dependency, and then
+turns itself off:
+
+  WARNING: possible circular locking dependency detected
+  o2hb-hb8/377 is trying to acquire lock:
+  (&res->spinlock){+.+.}-{3:3}, at: __dlm_lookup_lockres+0xb7/0x150
+  but task is already holding lock:
+  (&dlm->master_lock){+.+.}-{3:3}, at: dlm_clean_master_list+0x10a/0xbf0
+
+Look the lockres up with __dlm_lookup_lockres_full(), which takes no
+lockres lock, and test DLM_LOCK_RES_DROPPING_REF after dropping
+dlm->master_lock.  As before, a lockres with that flag set counts as not
+found and the walk goes on.  Update the comment in
+dlm_clean_master_list(), which said that the walk restarts whenever a
+lockres is found.
+
+Found with slockdep.
+
+Link: https://patch.msgid.link/20261219235049.3714362-1-sashal@kernel.org
+Fixes: ba2bf2185121 ("ocfs2_dlm: fix cluster-wide refcounting of lock resources")
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reviewed-by: Joseph Qi <joseph.qi@linux.alibaba.com>
+Cc: Mark Fasheh <mark@fasheh.com>
+Cc: Joel Becker <jlbec@evilplan.org>
+Cc: Heming Zhao <heming.zhao@suse.com>
+
+ fs/ocfs2/dlm/dlmmaster.c |   19 +++++++++++--------
+ 1 file changed, 11 insertions(+), 8 deletions(-)
+
+--- a/fs/ocfs2/dlm/dlmmaster.c~ocfs2-dlm-fix-lock-order-inversion-in-dlm_reset_mleres_owner
++++ a/fs/ocfs2/dlm/dlmmaster.c
+@@ -3303,13 +3303,20 @@ static struct dlm_lock_resource *dlm_res
+ 	struct dlm_lock_resource *res;
+ 
+ 	/* Find the lockres associated to the mle and set its owner to UNK */
+-	res = __dlm_lookup_lockres(dlm, mle->mname, mle->mnamelen,
+-				   mle->mnamehash);
++	res = __dlm_lookup_lockres_full(dlm, mle->mname, mle->mnamelen,
++					mle->mnamehash);
+ 	if (res) {
+ 		spin_unlock(&dlm->master_lock);
+ 
+-		/* move lockres onto recovery list */
+ 		spin_lock(&res->spinlock);
++		if (res->state & DLM_LOCK_RES_DROPPING_REF) {
++			spin_unlock(&res->spinlock);
++			dlm_lockres_put(res);
++			spin_lock(&dlm->master_lock);
++			return NULL;
++		}
++
++		/* move lockres onto recovery list */
+ 		dlm_set_lockres_owner(dlm, res, DLM_LOCK_RES_OWNER_UNKNOWN);
+ 		dlm_move_lockres_to_recovery_list(dlm, res);
+ 		spin_unlock(&res->spinlock);
+@@ -3436,11 +3443,7 @@ top:
+ 			     "%u to %u!\n", dlm->name, dead_node, mle->master,
+ 			     mle->new_master);
+ 
+-			/* If we find a lockres associated with the mle, we've
+-			 * hit this rare case that messes up our lock ordering.
+-			 * If so, we need to drop the master lock so that we can
+-			 * take the lockres lock, meaning that we will have to
+-			 * restart from the head of list. */
++			/* if a lockres was reset, the mle has been put */
+ 			res = dlm_reset_mleres_owner(dlm, mle);
+ 			if (res)
+ 				/* restart */
+_
