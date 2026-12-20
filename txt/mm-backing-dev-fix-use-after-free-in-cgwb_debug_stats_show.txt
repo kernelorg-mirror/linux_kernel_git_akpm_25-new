@@ -1,0 +1,55 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: mm/backing-dev: fix use-after-free in cgwb_debug_stats_show()
+Date: Sat, 19 Dec 2026 22:50:00 -0800
+
+With a 3 second delay added after cgwb_calc_thresh(), deleting a disk
+or unmounting btrfs during a read of /sys/kernel/debug/bdi/<bdi>/wb_stats
+gives "BUG: KASAN: slab-use-after-free in cgwb_debug_stats_show".  Without
+the delay the window is small, and only root can read the file.  Nobody
+has reported it.
+
+cgwb_debug_stats_show() takes a reference on each wb so that it can drop
+rcu_read_lock() around cgwb_calc_thresh() and then carry on along
+bdi->wb_list from that wb.  The reference keeps cgwb_release_workfn()
+away, but cgwb_bdi_unregister() takes every wb off the list whether or
+not it is referenced, and it runs before bdi_debug_unregister() removes
+the file.  With "next" being the wb which follows wb on the list:
+
+cgwb_debug_stats_show()         bdi_unregister()
+  wb_tryget(wb)
+  rcu_read_unlock()
+  cgwb_calc_thresh(wb)            cgwb_bdi_unregister()
+                                    cgwb_kill(next)
+                                    wb_shutdown(wb)
+                                      list_del_rcu(&wb->bdi_node)
+                                    wb_shutdown(next)
+                                      list_del_rcu(&next->bdi_node)
+                                cgwb_release_workfn(next)
+                                  call_rcu(&next->rcu, cgwb_free_rcu)
+                                cgwb_free_rcu(next)
+  rcu_read_lock()
+  wb_put(wb)
+  wb->bdi_node.next is still next
+  wb_tryget(next)
+
+wb_shutdown() clears WB_registered before it unlinks the wb.  So end the
+walk when the wb is no longer registered.  If the bit is still set after
+rcu_read_lock() then the wb was on the list at that time, and whatever
+its ->next points to cannot be freed before rcu_read_unlock().  Read the
+bit before wb_put(): if that put is the last one, the wb's own release
+can clear it and the listing would end early with the bdi still there.
+
+Fixes: 4b5bbc39d7a6 ("writeback: support retrieving per group debug writeback stats of bdi")
+Cc: Kemeng Shi <shikemeng@huaweicloud.com>
+Cc: Jan Kara <jack@suse.cz>
+Cc: Tejun Heo <tj@kernel.org>
+Cc: "Matthew Wilcox (Oracle)" <willy@infradead.org>
+Cc: David Hildenbrand <david@kernel.org>
+---
+Tested on x86_64 with KASAN, lockdep and PREEMPT, using a 3 second delay
+after cgwb_calc_thresh(): disk deletion and btrfs unmount each gave the
+KASAN report above without this patch and none with it.  With no bdi
+going away a read still lists every wb, including when a wb's memcg is
+removed during the read.  No report without the delay on either kernel.
+
+No stable Cc added.  The commit named in Fixes has none and is in v6.10.
