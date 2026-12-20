@@ -1,0 +1,110 @@
+From: Joseph Qi <joseph.qi@linux.alibaba.com>
+Subject: ocfs2: uncache and release quota block on extension error path
+Date: Sat, 19 Dec 2026 10:40:24 +0800
+
+ocfs2_extend_local_quota_file() marks the newly mapped quota block
+uptodate in the inode metadata cache before it starts the journal
+transaction.  When ocfs2_start_trans() or a later step fails, the error
+path returns without uncaching the block and without advancing
+oinfo->dqi_blocks.  The i_size growth has already been committed in its
+own transaction, so the next quota allocation maps the same logical
+block to the same physical block, and ocfs2_set_new_buffer_uptodate()
+hits
+
+  kernel BUG at fs/ocfs2/uptodate.c:509!
+  BUG_ON(ocfs2_buffer_cached(ci, bh))
+
+This is the same bug class that commit 737f34137844 ("ocfs2: uncache
+inode which has failed entering the group") fixed in ocfs2_group_add();
+the local quota paths never got the same treatment.  It triggers on a
+clean mkfs.ocfs2 image with no on-disk corruption, so the mount-time
+count validation in commit b10ef5d2c208 ("ocfs2: validate chunk and
+block counts of the local quota file") does not cover it.
+
+ocfs2_local_quota_add_chunk() has the same stale-cache problem: its
+error path releases bh/dbh but never uncaches them, so a failure after
+ocfs2_set_new_buffer_uptodate() but before dqi_blocks is advanced leaves
+the blocks cached for the next attempt.
+
+Uncache the block(s) on the error paths of both functions, mirroring
+737f34137844.  In ocfs2_extend_local_quota_file() also start the
+transaction before caching the block, initialize bh to NULL and brelse
+it on the success path (it was leaked on every call).  In
+ocfs2_local_quota_add_chunk() brelse dbh on success as well; only bh is
+retained as the chunk header.
+
+Link: https://patch.msgid.link/20261219024024.495494-1-joseph.qi@linux.alibaba.com
+Fixes: 0e7f387bf386 ("ocfs2: Initialize blocks allocated to local quota file")
+Signed-off-by: Joseph Qi <joseph.qi@linux.alibaba.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reported-by: Yifan Deng <cucdylandeng@gmail.com>
+Closes: https://lore.kernel.org/ocfs2-devel/20261218074937.3364500-1-cucdylandeng@gmail.com/
+Cc: Heming Zhao <heming.zhao@suse.com>
+Cc: Mark Fasheh <mark@fasheh.com>
+Cc: Joel Becker <jlbec@evilplan.org>
+Cc: <stable@vger.kernel.org>
+
+ fs/ocfs2/quota_local.c |   15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+--- a/fs/ocfs2/quota_local.c~ocfs2-uncache-and-release-quota-block-on-extension-error-path
++++ a/fs/ocfs2/quota_local.c
+@@ -1112,10 +1112,15 @@ static struct ocfs2_quota_chunk *ocfs2_l
+ 	list_add_tail(&chunk->qc_chunk, &oinfo->dqi_chunk);
+ 	chunk->qc_headerbh = bh;
+ 	*offset = 0;
++	brelse(dbh);
+ 	return chunk;
+ out_trans:
+ 	ocfs2_commit_trans(OCFS2_SB(sb), handle);
+ out:
++	if (bh)
++		ocfs2_remove_from_cache(INODE_CACHE(lqinode), bh);
++	if (dbh)
++		ocfs2_remove_from_cache(INODE_CACHE(lqinode), dbh);
+ 	brelse(bh);
+ 	brelse(dbh);
+ 	kmem_cache_free(ocfs2_qf_chunk_cachep, chunk);
+@@ -1135,7 +1140,7 @@ static struct ocfs2_quota_chunk *ocfs2_e
+ 	struct ocfs2_local_disk_chunk *dchunk;
+ 	int epb = ol_quota_entries_per_block(sb);
+ 	unsigned int chunk_blocks;
+-	struct buffer_head *bh;
++	struct buffer_head *bh = NULL;
+ 	u64 p_blkno;
+ 	int status;
+ 	handle_t *handle;
+@@ -1178,7 +1183,6 @@ static struct ocfs2_quota_chunk *ocfs2_e
+ 		mlog_errno(status);
+ 		goto out;
+ 	}
+-	ocfs2_set_new_buffer_uptodate(INODE_CACHE(lqinode), bh);
+ 
+ 	/* Local quota info, chunk header and the new block we initialize */
+ 	handle = ocfs2_start_trans(OCFS2_SB(sb),
+@@ -1189,6 +1193,8 @@ static struct ocfs2_quota_chunk *ocfs2_e
+ 		mlog_errno(status);
+ 		goto out;
+ 	}
++	ocfs2_set_new_buffer_uptodate(INODE_CACHE(lqinode), bh);
++
+ 	/* Zero created block */
+ 	status = ocfs2_journal_access_dq(handle, INODE_CACHE(lqinode), bh,
+ 				 OCFS2_JOURNAL_ACCESS_CREATE);
+@@ -1230,10 +1236,15 @@ static struct ocfs2_quota_chunk *ocfs2_e
+ 		goto out;
+ 	}
+ 	*offset = chunk_blocks * epb;
++	brelse(bh);
+ 	return chunk;
+ out_trans:
+ 	ocfs2_commit_trans(OCFS2_SB(sb), handle);
+ out:
++	if (bh) {
++		ocfs2_remove_from_cache(INODE_CACHE(lqinode), bh);
++		brelse(bh);
++	}
+ 	return ERR_PTR(status);
+ }
+ 
+_
