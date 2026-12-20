@@ -1,6 +1,6 @@
 From: Andrew Morton <akpm@linux-foundation.org>
 Subject: mm/memcontrol: keep exact page counts for dirty throttling
-Date: Sat, 19 Dec 2026 20:30:00 -0800
+Date: Sat, 19 Dec 2026 22:50:00 -0800
 
 Patch series "mm/memcg: cgroup writeback fixes".
 
@@ -14,7 +14,8 @@ near its initial 100MB/s for seconds and never follows io.max down.
 
 With both patches every stall we measured is gone (a 1M append after
 fdatasync() over 100ms: 19 of 42 -> 0 of 42; fio asking for 1GB/s fell
-short in 4 of 8 runs -> 0 of 8), the memcg dirty limit holds, and
+short in 4 of 8 runs -> 0 of 8; four PostgreSQL servers at 4/16MiB dirty
+limits: 243416 zero-rate pauses -> 664), the memcg dirty limit holds, and
 dirty_ratelimit settles near the device's rate in 5 to 9 seconds.  Writers
 in a 4G memcg, under io.max or under a small vm.dirty_bytes got 6-34%
 faster.
@@ -23,8 +24,16 @@ Some tests got slower: a 2G write into a 512M memcg on a RAM disk went
 from 6.4 to 3.4GB/s, and 64 random writers in one memcg lost two thirds of
 their IOPS.  Mainline's speed came from ignoring the memcg's dirty limit,
 and those IOPS were rewrites of pages already dirty: the same bytes reach
-the disk, and over 15 seconds the sequential writer is as fast as before. 
+the disk, and over 15 seconds the sequential writer is as fast as before.
 Holding a memcg to its dirty limit is the point of having one.
+
+Not fixed here: a new wb starts its bandwidth estimate at 100MB/s, which
+costs the first seconds on devices faster than about 2.5GB/s; one flusher
+work item per wb caps a single memcg's writeback at one thread (about
+4GB/s on a RAM disk); with one writer per wb dirty_ratelimit can take more
+than 15 seconds to settle, though throughput matches the device; and
+lowering memory.max below a memcg's dirty page cache stalled its writers
+for minutes on a KASAN and lockdep kernel, with or without these patches.
 
 
 This patch (of 2):
@@ -32,101 +41,62 @@ This patch (of 2):
 A task writing in a memcg can be stalled for one to four seconds by dirty
 throttling which acts on page counts that are seconds out of date.
 Viacheslav Dubeyko measured one fio run in 20 dropping from 11GB/s to
-0.94GB/s: the memcg's dirty count sat at 117956 pages for two seconds
-while the writer's own wb had at most 37 dirty pages [1].  In the tests
-below, without this patch, a 1M append after fdatasync() took over 100ms
-in 19 of 42 tries and up to two seconds, and fio asking for 1GB/s got
-609-836MB/s in 4 of 8 runs.
-
-This patch removes those stalls.  It also changes behaviour: a memcg's
-dirty limit is applied all the time.  Today a burst of writes usually
-ends before the counts catch up, and is not throttled.  With this patch
-a writer which takes its memcg over the limit is throttled at once.
+0.94GB/s [1].  Kendall Clark counted the same stalled pauses on his own
+load [4].
 
 mem_cgroup_wb_stats() gives balance_dirty_pages() the memcg's file, dirty
 and writeback page counts from rstat.  Since commit d9b3ce8769e3 ("mm:
 writeback: ratelimit stat flush from mem_cgroup_wb_stats") only the
 two-second periodic flush refreshes them, because flushing on each call
-made a Postgres workload regress [2].  The global domain reads vmstat and
-each wb reads percpu counters, which are never out by more than a batch
-per CPU.  Only the memcg domain is fed from counts whose error has no
-bound.
+made a Postgres workload regress [2].  The global domain and each wb read
+percpu counters, which are never out by more than a batch per CPU.
 
-Count a memcg's file, dirty and writeback pages separately for this.  The
-counts are updated in each ancestor where the rstat counts are updated,
-in the per-cpu structure which memcg_rstat_updated() already walks, and
-mem_cgroup_wb_stats() sums them over the CPUs.  It no longer flushes
-rstat.  This is how it worked from commit 0b3d6e6f2dd0 ("mm: writeback:
-use exact memcg dirty counts") until the switch to rstat.
+Count a memcg's file, dirty and writeback pages separately, in each
+ancestor, in the per-cpu structure which memcg_rstat_updated() already
+walks.  mem_cgroup_wb_stats() sums them over the CPUs and no longer
+flushes rstat, as it did from commit 0b3d6e6f2dd0 ("mm: writeback: use
+exact memcg dirty counts") until the switch to rstat.  All three counts
+have to be current: the dirty limit is computed from the file count.
 
-All three counts have to be current.  The dirty limit is computed from
-the file count, so a current dirty count read against an old file count
-looks over the limit while the page cache is growing.
+This removes the stalls.  It also means a memcg's dirty limit is now
+applied all the time: today a burst of writes usually ends before the
+counts catch up, and is not throttled.  A writer which takes its memcg
+over the limit is throttled at once.
 
-Measured on 64 CPUs with XFS on a RAM disk, which writeback fills at
-about 3.7GB/s, and on a virtio-blk disk which takes 2.4GB/s.  Both
-kernels had "writeback: let foreign flushes reach dying cgwbs" [3]; the
-second also had "writeback: update dirty_ratelimit from the domain which
-throttles the tasks" and "writeback: read jiffies under list_lock in
-__wb_update_bandwidth()".  A memcg of 512M has a dirty limit of 100M.
+64 CPUs, XFS on a RAM disk (about 3.7GB/s) and on a virtio-blk disk
+throttled to 200MB/s.  The RAM disk rows have [3] on both kernels; the
+PostgreSQL and 200MB/s rows compare mm-new with this series, [3] and the
+other writeback patches.
 
-Stalls                                         without       with
-  1M append after fdatasync(), over 100ms      19 of 42      0 of 42
-  same, on the virtio-blk disk                 20 of 42      0 of 42
-  same, memcg dirty limit of about 4M          12 of 28      0 of 28
-  fio 2G write at --rate=1g, runs short         4 of 8       0 of 8
-  same, longest stall                             2.0s        19ms
-  oltp_write_only, TPS, slowest of 5 runs         66132        66382
-  oltp_write_only, TPS, median                    69285        69381
+Stalls                                        without       with
+  1M append after fdatasync(), over 100ms      19 of 42     0 of 42
+  fio 2G write at --rate=1g, runs short          4 of 8      0 of 8
+  4 PostgreSQL, 4/16MiB limits, zero-rate
+    pauses in the memcg domain                   243416         664
+  same, oltp_write_only TPS (median)              42910       67342
 
 Throughput
-  fio 2G sequential write, new 512M memcg       6.4GB/s      3.4GB/s
-  same, on the virtio-blk disk                  3.6GB/s      2.4GB/s
-  same, 15 second run                       3.0-4.0GB/s      3.9GB/s
-  same, file left by a removed memcg            6.4GB/s      3.5GB/s
-  same, 4G memcg                            4.0-4.4GB/s  4.6-5.9GB/s
-  same, 30s, io.max 200MB/s after 10s       1.0-1.3GB/s      1.4GB/s
-  64 random 4k writers in a 2G memcg, IOPS    3.9M-4.7M    1.3M-1.5M
-  same, on the virtio-blk disk, IOPS          6.6M-8.4M  0.35M-0.41M
-  64 memcgs, one writer each, IOPS            2.8M-3.0M    2.6M-2.7M
+  2G sequential write, new 512M memcg         6.4GB/s     3.4GB/s
+  same, 200MB/s disk                       188-210MB/s 211-212MB/s
+  same, 4G memcg                           4.0-4.4GB/s 4.6-5.9GB/s
+  64 random 4k writers in a 2G memcg, IOPS      4.3M        1.4M
+  same, 200MB/s disk                       3.5M, 2.9M         51k
 
-The sequential writer in a 512M memcg now runs at the speed of writeback.
-Without this patch it sat 3.6 to 5.7 times over the memcg's dirty setpoint
-in a 15 second run, and over 15 seconds the two are equal.  On the file
-left by a removed memcg the writer waits for dirty pages which still belong
-to that memcg's wb unless [3] is applied: without [3] that row was 1.4GB/s.
-
-The 64 random writers each write a 16M file and, as fio does by default,
-call fadvise(POSIX_FADV_DONTNEED) after each pass over it.  That writes the
-file back from the writer itself, with no throttling.  Profiled against
-mm-new, without this patch the stale counts let the writers keep 1G dirty
-against a memcg dirty limit of 400M, and they did 98% of the writeback
-themselves, on 64 CPUs at once.  With this patch the limit holds, the
-writers spend 90% of their time in balance_dirty_pages() pacing pauses, and
-the wb's one flusher work item, busy 85% of the time, does half of the
-writing.  What is lost is rewrites of pages which are still dirty: on the
-virtio-blk disk 22.8GB per run reached the disk without the patch and
-23.8GB with it.
-
-The 64 memcgs ran with vm.dirty_bytes at 16M.  A disk slower than the
-writers was not measured.
-
-The patch in [1] flushes rstat before the first sleep of a
-balance_dirty_pages() call instead.  Measured against mm-new without
-[3], it keeps the unthrottled throughput and removes the stalls of the
-first row, but 4 of 14 appends still took over 100ms with a 4M limit.
-
-The cost is one per-cpu add per memcg level for each change to these
-counts, and a read of one cacheline per possible CPU in each
-mem_cgroup_wb_stats() call.  16 tasks reading 8G through a 1G memcg used
-4.27 CPU seconds with the patch and 4.28 without.  With 64 writers in
-one memcg mem_cgroup_wb_stats() is 1.8% of the CPU time.
+The sequential writer now runs at the speed of writeback, and over 15
+seconds the two are equal.  Without this patch the stale counts let the
+64 random writers keep the memcg 2.6 times over its limit and rewrite
+dirty pages at memory speed.  With it the limit holds and the 200MB/s
+disk runs at 205MB/s, so more bytes reach it.  The patch in [1], which
+flushes rstat before the first sleep, leaves 6921 zero-rate pauses in the
+PostgreSQL test.  The cost is one per-cpu add per memcg level per count
+change, and 1.8% of CPU time in mem_cgroup_wb_stats() with 64 writers in
+one memcg.
 
 Link: https://lore.kernel.org/20261218220842.97513-1-vdubeyko@coreweave.com [1]
 Link: https://lore.kernel.org/20240118184235.618164-1-shakeelb@google.com [2]
 Link: https://lore.kernel.org/20261015-wb-dying-cgwb-flush-v7-0-9278d9ebaf5d@honeycomb.io [3]
+Link: https://lore.kernel.org/CANR4Qds=kqfT=X1ZDjRSVd=f4PYyquHtB-idomTmRcBc+Oi0Bg@mail.gmail.com [4]
 Fixes: d9b3ce8769e3 ("mm: writeback: ratelimit stat flush from mem_cgroup_wb_stats")
-Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
 Reported-by: Viacheslav Dubeyko <vdubeyko@coreweave.com>
 Cc: Jan Kara <jack@suse.cz>
 Cc: Johannes Weiner <hannes@cmpxchg.org>
@@ -148,22 +118,19 @@ replaced under writers with its inodes moved to the successor, six races
 widened with delays and nine error paths injected, and the counts still
 equalled rstat.  No kernel report in any boot.
 
-Measured against mm-new alone, without [3] or the two writeback
-patches, the removed-memcg row fell from 6.4 to 1.4GB/s and the 64
-random writers from 3.9M-4.7M to 1.4M-2.0M IOPS; the stall rows and the
-512M sequential write were much as above.  This patch with [3] and
-without the two writeback patches was not measured.  The 4M-limit
-append row is from a second boot; in the first, neither kernel had an
-append over 100ms.
+Against mm-new alone, without [3] or the other writeback patches, the
+removed-memcg row fell from 6.4 to 1.4GB/s and the 64 random writers from
+3.9M-4.7M to 1.4M-2.0M IOPS.  The PostgreSQL rows are totals and medians
+over 12 loads of 20 seconds on 4 boots; mm-new with [1] gave 6921 pauses
+and 67785 TPS.  The 200MB/s disk was measured at 204-212MB/s through XFS.
 
-Not tested: other architectures, PREEMPT_RT, a disk slower than the
-writers.
+Not tested: other architectures, PREEMPT_RT.
 
  mm/memcontrol.c |   72 ++++++++++++++++++++++++++++++++++++++++++----
  1 file changed, 67 insertions(+), 5 deletions(-)
 
---- a/mm/memcontrol.c~mm-memcontrol-keep-exact-page-counts-for-dirty-throttling
-+++ a/mm/memcontrol.c
+--- a/mm/memcontrol.c
++++ b/mm/memcontrol.c
 @@ -667,6 +667,14 @@ static inline int memcg_events_index(enu
  	return mem_cgroup_events_index[idx];
  }
@@ -280,4 +247,3 @@ writers.
  
  	*pheadroom = PAGE_COUNTER_MAX;
  	while ((parent = parent_mem_cgroup(memcg))) {
-_
