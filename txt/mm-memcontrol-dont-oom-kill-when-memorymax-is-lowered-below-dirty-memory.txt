@@ -1,0 +1,197 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: mm/memcontrol: don't OOM-kill when memory.max is lowered below dirty memory
+Date: Sun, 20 Dec 2026 12:00:00 -0800
+
+Patch series "mm/memcg: wait for writeback when shrinking memory.max and
+memory.high".
+
+When the user lowers a memcg's memory.max with !O_NONBLOCK,
+memory_max_write() can burn through its 16 retries in 30ms then start
+killing processes in the container.  It shouldn't - it should start
+writeback when needed and wait for writeback/reclaim to bring the memcg
+below the new memory.max.
+
+memory_high_write() has the same problem.  It gives up after the same 16
+reclaim calls and returns with the usage still above the new memory.high.
+
+Reclaim skips dirty and writeback folios, and cgroup2 does not wait for
+them.  So the 16 failed reclaim calls pass in about 30ms, long before
+the first writeback completes.
+
+Nobody starts the writeback for the memcg either, because the task
+writing the limit dirties nothing and is never throttled in
+balance_dirty_pages().
+
+Michal Hocko asked for this when the memory.high retries were added [1]:
+"if this is really about dirty memory then we should probably be more
+pro-active in flushing it".
+
+With the patches, 64 stopped writers holding 2.1G of dirty cache on a
+20 MB/s disk are no longer killed when memory.max goes to 1G (64 kills
+-> 0).  400M of dirty cache under an 800M limit is no longer killed
+after 0.03s: the write takes 12s, which is what the disk needs.
+
+The series is four patches.
+
+"mm/page-writeback: queue cgroup writeback through
+wb_start_writeback_pages()" only merges the new helper with an existing
+function, and is kept separate so that it can be reviewed on its own.
+
+"mm/page-writeback: stop warning when a writeback work cannot be allocated"
+adds __GFP_NOWARN to the work allocation of both callers, and is to be
+folded into the first two.
+
+Link: https://lore.kernel.org/20191023065949.GD754@dhcp22.suse.cz [1]
+
+
+This patch (of 4):
+
+64 stopped writers holding 2.1G of mostly dirty cache on a 20 MB/s disk
+lost between 4 and 64 of their tasks to "echo 1G > memory.max".  The OOM
+killer ran 30ms into the write, while the cache was still being written
+back.
+
+memory_max_write() allows 16 failed reclaim calls.  They return within
+microseconds and pass long before the first writeback completes.
+
+Restore the count when reclaim makes progress.  That is what the page
+allocator does, and a write which makes progress should not be killed
+for earlier failures.
+
+If dirty and writeback pages could bring the usage down to the limit,
+queue writeback of the shortfall on the memcg's own wbs, instead of
+waking every flusher.
+
+The shortfall is the excess less the pages already under writeback, and
+the work is split between the memcg's wbs by their dirty pages.
+
+Then sleep until writeback completes, and count a failure at most once a
+second.  OOM now takes about 15 seconds without progress, and a memcg
+with nothing to write back is still killed at once.
+
+The writeback is queued with a new reason, WB_REASON_MEMCG_SHRINK, so
+that the tracepoints say why it was started.
+
+Without cgroup writeback a memcg's dirty pages cannot be told apart per
+bdi, so the shortfall is split between the bdis by their dirty pages.
+That configuration needs CONFIG_BLOCK=n now that MEMCG selects
+BLK_CGROUP.
+
+There reclaim itself waits for writeback of folios marked for reclaim
+(writeback_throttling_sane() is false), so a device that makes no
+progress blocks the write rather than OOM-killing, as before.
+
+Fixes: b6e6edcfa405 ("mm: memcontrol: reclaim and OOM kill when shrinking memory.max below usage")
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Michal Hocko <mhocko@kernel.org>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: <stable@vger.kernel.org>
+---
+Tested on x86_64: 64 CPUs, two NUMA nodes, 32G, cgroup2, XFS, a
+performance config without debug options, CONFIG_CPA_DEBUG off.  The
+disks were virtio-blk, throttled to 20MB/s and 200MB/s, and a RAM disk.
+
+64 stopped writers, 2.1G of mostly dirty cache, 20 MB/s disk, memory.max
+set to 1G
+                              without             with
+ kills                         64                  0
+ time of the write             3.7 s (killed)      35.1 s
+ pages written during it       -                   733 MB
+ the same with MGLRU           64                  0
+
+The 35 seconds is what the disk needs for the excess.  Earlier runs of
+the same case without the patch killed 33, 64 and 4 tasks.
+
+400M of dirty cache and 600M of anon in a memcg, memory.max 800M
+ - without: 1 kill after 0.03 s
+ - with: 0 kills, the write takes 12.4 s
+ - with the dirty thresholds raised so that nothing else writes: 0
+   kills in 4.95 s, and one work of 53336 pages was queued for an excess
+   of about 54000, which wrote 53336 pages
+ - an earlier revision which added 25% to the request queued 66647 pages
+   for the same excess and wrote 67584; dropping the 25% cost nothing
+
+Cases which must still be killed
+ - anon which cannot be reclaimed: killed after 0.02 s, no writeback
+   queued
+ - dirty pages which cannot be written (io.max 4096 B/s): killed after
+   22 seconds
+
+Counting the dirty pages: the memcg's NR_FILE_DIRTY equalled the sum of
+its wbs' WB_RECLAIMABLE in every run logged (the largest difference was
+49164 against 49152 pages), so the split uses the memcg counter.
+
+Fault injection: the work allocation forced to fail once, then every
+time.  Once: the write took 9.7 s with 0 kills and the next round queued
+the work.  Every time (4 failures): 9.4 s, 0 kills, because reclaim and
+the periodic writeback finished the job.
+
+Debug kernel: the same runs with KASAN, lockdep and failslab gave no
+report.  Every exit of memory_max_write() was reached: a signal, rmdir of
+the memcg, a superseded limit, no victim and O_NONBLOCK.
+
+Performance of the write itself, two runs each, without / with
+ - RAM disk: 0.61 s and 0.69 s / 0.35 s and 0.34 s
+ - 200 MB/s disk: 7.6 s and 7.6 s / 6.0 s and 5.9 s
+
+Not fixed: memory.max written while other writers keep dirtying can
+still OOM-kill through try_charge_memcg(), which is not changed.  Each
+failed round queues another work while an earlier one is pending; 13
+works in the 64-writer run, with no ill effect seen.
+
+Eight memcgs with one writer each, memory.max lowered in all: 0 kills,
+every write returned in 0.18 to 0.5 s.  Only one needed a writeback
+round, so two overlapping walks of the bdi list were not shown.
+
+A signal, removal and a superseding write during the wait, with
+CONFIG_CGROUP_WRITEBACK=y
+ - SIGTERM: the write returned 1.02 s later, 0 kills
+ - rmdir of the memcg: returned after 0.08 s, the write ended 0.02 s
+   after it
+ - a second write of another limit: the first returned 1.02 s later
+ - O_NONBLOCK: returned in 13 ms with no wait events
+
+A disk which writes nothing (4 KB/s), with CONFIG_CGROUP_WRITEBACK=y:
+the OOM killer ran once after 16.4 s.  If the memcg's only dirtier is
+gone, oom_kill stays 0 ("no killable processes") after 25.9 s.
+
+cgroup v1 (memory.limit_in_bytes), without the series and with it
+ - memory_max_write(), memory_high_write(), memcg_limit_wait_writeback()
+   and wb_start_writeback_pages() were never entered from v1 (0 kprobe
+   hits), and the reclaim options never carried the new bit
+ - 64 stopped writers, 1.3G of dirty cache, limit lowered to 1G: 56.68 s
+   and 56.84 s, 0 kills
+ - 400M dirty and 600M anon, limit 800M: 6.37 s and 6.33 s, 0 kills
+ - the same with 8 running writers: 65.38 s and 66.26 s, 0 kills
+ - 1.5G of anon only: 0.47 s and 0.43 s, 0 kills
+ - with KASAN and lockdep: 0 reports in any of them
+
+CONFIG_CGROUP_WRITEBACK=n, without the series and with it.  MEMCG
+selects BLK_CGROUP, so the option was cleared with a test-only Kconfig
+change
+ - 64 stopped writers, 2G, 20 MB/s disk, limit lowered to 1G: 67.07 s
+   and 66.92 s, 0 kills
+ - 400M dirty and 600M anon, limit 800M: 6.37 s and 10.32 s, 0 kills;
+   53732 pages were queued for an excess of about 54000, and the reclaim
+   call made no VMSCAN_THROTTLE_WRITEBACK throttles
+ - a neighbouring memcg's dirty data on another disk: 200 MB flushed
+   without the series, 52 MB with it
+ - dirty data of an older neighbour on the same disk: 37.34 s and
+   21.35 s, 103888 pages in 9 works over 6 rounds, 0 kills
+ - 16 loop devices: 11.52 s, 130 works over 16 bdis in 8 rounds, 0 kills
+ - unkillable anon: killed after 0.02 s, as before
+ - the problem did not occur without the series in this configuration,
+   which never killed in any run
+ - a disk which writes nothing: the write blocks in reclaim with 0
+   kills, as the code of the base kernel does.  That case was not run
+   without the series, so the comparison rests on the code
+
+Failslab on the work allocation, once and always, with KASAN and lockdep:
+CONFIG_CGROUP_WRITEBACK=n 10.7 s and 29.5 s (32 faults), =y 11.7 s and
+15.1 s.  0 kills and 0 reports in all four.
+
+Every added branch of the new code was reached, with CONFIG_BLOCK=n only
+compiled.  The branch where writeback already covers the excess was
+reached by staging 400M of writeback with sync_file_range().
+
+Not tested: other architectures, CONFIG_BLOCK=n beyond a build.

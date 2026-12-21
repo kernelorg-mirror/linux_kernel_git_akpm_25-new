@@ -1,0 +1,168 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: mm/page-writeback: queue cgroup writeback through wb_start_writeback_pages()
+Date: Sun, 20 Dec 2026 12:00:00 -0800
+
+The earlier patch in this series, "mm/memcontrol: don't OOM-kill when
+memory.max is lowered below dirty memory", adds wb_start_writeback_pages().
+It allocates a wb_writeback_work, fills it in and queues it, as
+cgroup_writeback_by_id() already does by hand.
+
+Make cgroup_writeback_by_id() call the new function.
+
+This is a separate patch for reviewability.  The earlier patch adds the new
+code.  This one only merges it with the existing cgroup_writeback_by_id().
+
+That way the new code can be read without also reviewing changes to
+existing code.
+
+No functional change.
+
+wb_start_writeback_pages() returns -ENOMEM when the allocation fails, and
+takes the wb_completion which cgroup_writeback_by_id() passes.  The
+wb_has_dirty_io() check moves to its memcg caller.
+
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Michal Hocko <mhocko@kernel.org>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+---
+Tested on x86_64, a performance config, by running cgroup_writeback_by_id()
+through its one caller, mem_cgroup_flush_foreign(): a memcg dirtying pages
+of a file whose inode belongs to another memcg's wb, with the writes
+throttled in balance_dirty_pages().
+
+The writeback_queue tracepoint reported 27 works with reason
+foreign_flush.  For each, nr_pages equalled the dirty * 10 / 8 count
+printed from cgroup_writeback_by_id() (10880, 320, 160, 80, 40 ...).
+
+The new caller's -ENOMEM return was exercised by forcing the allocation to
+fail, once and every time, in the tests of the earlier patch
+"mm/memcontrol: don't OOM-kill when memory.max is lowered below dirty
+memory".
+
+Built with CONFIG_CGROUP_WRITEBACK=n (a test-only Kconfig change, as
+MEMCG selects BLK_CGROUP) and with CONFIG_BLOCK=n.  0 warnings in
+mm/memcontrol.c, mm/vmscan.c, mm/page-writeback.c, mm/backing-dev.c,
+fs/fs-writeback.c and include/linux/writeback.h.
+
+None with W=1 on the first kernel.
+
+With the option off, mem_cgroup_start_writeback() walks the bdis and the
+series does not use cgroup_writeback_by_id().
+
+Not tested: a failure of the work allocation in cgroup_writeback_by_id()
+itself.  Failslab on its range fired nothing.
+
+ fs/fs-writeback.c         |   31 +++++++++----------------------
+ include/linux/writeback.h |    4 ++--
+ mm/memcontrol.c           |    6 +++---
+ 3 files changed, 14 insertions(+), 27 deletions(-)
+
+--- a/fs/fs-writeback.c~mm-page-writeback-queue-cgroup-writeback-through-wb_start_writeback_pages
++++ a/fs/fs-writeback.c
+@@ -1193,7 +1193,6 @@ int cgroup_writeback_by_id(u64 bdi_id, i
+ 	struct backing_dev_info *bdi;
+ 	struct cgroup_subsys_state *memcg_css;
+ 	struct bdi_writeback *wb;
+-	struct wb_writeback_work *work;
+ 	long dirty;
+ 	int ret;
+ 
+@@ -1233,19 +1232,7 @@ int cgroup_writeback_by_id(u64 bdi_id, i
+ 	dirty = dirty * 10 / 8;
+ 
+ 	/* issue the writeback work */
+-	work = kzalloc_obj(*work, GFP_NOWAIT);
+-	if (work) {
+-		work->nr_pages = dirty;
+-		work->sync_mode = WB_SYNC_NONE;
+-		work->range_cyclic = 1;
+-		work->reason = reason;
+-		work->done = done;
+-		work->auto_free = 1;
+-		wb_queue_work(wb, work);
+-		ret = 0;
+-	} else {
+-		ret = -ENOMEM;
+-	}
++	ret = wb_start_writeback_pages(wb, dirty, reason, done);
+ 
+ 	wb_put(wb);
+ out_css_put:
+@@ -1388,29 +1375,29 @@ static void wb_start_writeback(struct bd
+  * @wb: bdi_writeback to write back
+  * @nr_pages: the most pages to write
+  * @reason: reason why writeback is started
++ * @done: wb_completion to signal when the work is done, or NULL
+  *
+  * Unlike wb_start_writeback(), which writes all dirty pages, this queues a
+- * work for at most @nr_pages pages.  Nothing is queued if the allocation of
+- * the work fails.
++ * work for at most @nr_pages pages.  Return -ENOMEM if the work cannot be
++ * allocated without sleeping.
+  */
+-void wb_start_writeback_pages(struct bdi_writeback *wb, long nr_pages,
+-			      enum wb_reason reason)
++int wb_start_writeback_pages(struct bdi_writeback *wb, long nr_pages,
++			     enum wb_reason reason, struct wb_completion *done)
+ {
+ 	struct wb_writeback_work *work;
+ 
+-	if (!wb_has_dirty_io(wb))
+-		return;
+-
+ 	work = kzalloc_obj(*work, GFP_NOWAIT);
+ 	if (!work)
+-		return;
++		return -ENOMEM;
+ 
+ 	work->nr_pages = nr_pages;
+ 	work->sync_mode = WB_SYNC_NONE;
+ 	work->range_cyclic = 1;
+ 	work->reason = reason;
++	work->done = done;
+ 	work->auto_free = 1;
+ 	wb_queue_work(wb, work);
++	return 0;
+ }
+ 
+ /**
+--- a/include/linux/writeback.h~mm-page-writeback-queue-cgroup-writeback-through-wb_start_writeback_pages
++++ a/include/linux/writeback.h
+@@ -186,8 +186,8 @@ void sync_inodes_sb(struct super_block *
+ void wakeup_flusher_threads(enum wb_reason reason);
+ void wakeup_flusher_threads_bdi(struct backing_dev_info *bdi,
+ 				enum wb_reason reason);
+-void wb_start_writeback_pages(struct bdi_writeback *wb, long nr_pages,
+-			      enum wb_reason reason);
++int wb_start_writeback_pages(struct bdi_writeback *wb, long nr_pages,
++			     enum wb_reason reason, struct wb_completion *done);
+ void inode_wait_for_writeback(struct inode *inode);
+ void inode_io_list_del(struct inode *inode);
+ 
+--- a/mm/memcontrol.c~mm-page-writeback-queue-cgroup-writeback-through-wb_start_writeback_pages
++++ a/mm/memcontrol.c
+@@ -4156,11 +4156,11 @@ static void mem_cgroup_start_writeback(s
+ 			if (!wb)
+ 				continue;
+ 			wb_dirty = wb_stat_sum(wb, WB_RECLAIMABLE);
+-			if (wb_dirty)
++			if (wb_dirty && wb_has_dirty_io(wb))
+ 				wb_start_writeback_pages(wb,
+ 					mult_frac(nr_pages, wb_dirty,
+ 						  max(dirty, wb_dirty)),
+-					WB_REASON_MEMCG_SHRINK);
++					WB_REASON_MEMCG_SHRINK, NULL);
+ 			wb_put(wb);
+ 		}
+ 		rcu_read_unlock();
+@@ -4215,7 +4215,7 @@ static void mem_cgroup_start_writeback(s
+ 		share = mult_frac(nr_pages, wb_dirty, max(total, wb_dirty));
+ 		share = clamp(share, 1UL, left);
+ 		wb_start_writeback_pages(&bdi->wb, share,
+-					 WB_REASON_MEMCG_SHRINK);
++					 WB_REASON_MEMCG_SHRINK, NULL);
+ 		left -= share;
+ 	}
+ 	rcu_read_unlock();
+_

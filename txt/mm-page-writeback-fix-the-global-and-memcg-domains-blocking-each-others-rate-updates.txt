@@ -1,0 +1,133 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: mm/page-writeback: fix the global and memcg domains blocking each other's rate updates
+Date: Sun, 20 Dec 2026 12:00:00 -0800
+
+Tasks writing in a memcg are throttled at a rate which does not follow
+the device.  With 64 random writers in a 2G memcg, the rate never came
+within 2x of the device's share in 15 seconds, and the memcg's dirty
+pages sat at 2.9 times its setpoint.
+
+After io.max cut a memcg's wb to 200MB/s, the rate never followed it
+down in a 30 second run.
+
+A task writing in a memcg is throttled by whichever of the global and
+memcg writeback domains gives the lower pos_ratio.  But every 200ms
+__wb_update_bandwidth() updates the wb's dirty_ratelimit from both
+domains, and the two updates block each other.
+
+The estimate task_ratelimit * write_bw / dirty_rate is the tasks' real
+rate only in the domain which throttled them.  In the other domain
+pos_ratio is higher and the estimate is too high by the ratio.
+
+An update moves dirty_ratelimit only as far as both its own estimate and
+wb->balanced_dirty_ratelimit allow, and the latter is what the other
+domain just stored.
+
+So with the memcg over its setpoint and the global domain well under,
+the rate stays put.
+
+Update dirty_ratelimit once per period, from the domain which
+balance_dirty_pages() used to throttle the tasks.
+
+With the patch the rate comes within 2x of write_bw / 64 in 5 to 9
+seconds.  The memcg's dirty pages sit at 0.97-1.08 of its setpoint.  With
+only the earlier patch in this series they sat at 1.13:
+"mm/memcontrol: fix dirty throttling stalls caused by stale page counts".
+
+After io.max cuts the wb to 200MB/s the rate follows in about 7 seconds.
+
+Tasks are now paced instead of stopped and released at the limit, so
+random writers get fewer free rewrites of still-dirty pages.  64 of them
+dropped from 2.77M to 1.38M IOPS for the same 50GB written.
+
+Fixes: c2aa723a6093 ("writeback: implement memcg writeback domain based throttling")
+Fixes: d9b3ce8769e3 ("mm: writeback: ratelimit stat flush from mem_cgroup_wb_stats")
+Cc: Jan Kara <jack@suse.cz>
+Cc: "Matthew Wilcox (Oracle)" <willy@infradead.org>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Tejun Heo <tj@kernel.org>
+---
+Tested on x86_64, 64 CPUs, 32G, XFS on a 12G RAM disk: mm-new, mm-new
+with this patch, mm-new with the earlier patch in this series
+("mm/memcontrol: fix dirty throttling stalls caused by stale page counts"),
+and mm-new with both.
+
+Correctness, with KASAN and lockdep
+ - 12 boots, no kernel report
+ - 2327 of 2327 traced updates computed the rate from the domain with
+   the smaller pos_ratio
+
+Kernels for the rows below: performance config, one .config for all
+four, CONFIG_CPA_DEBUG off.  Values are in the order mm-new / this patch
+alone / earlier patch alone / both.
+
+64 random 4k writers, 16M files, one 2G memcg, 15 seconds
+ - IOPS: 16.31M / 15.66M / 3.17M / 1.38M (three more runs: earlier
+   patch alone 2.94M, 2.60M, 1.93M; both 1.38M, 1.51M, 1.33M)
+ - rate within 2x of write_bw / 64 and staying there: never / never /
+   never / from 6.4 s (repeats with both: 4.63, 6.47 and 5.29 s)
+ - dirty / setpoint over the last 10 s: 2.94 / 2.93 / 1.13 / 1.08
+ - zero-rate throttle events: 5060 / 18912 / 23722 / 598
+ - writers' CPU: 899 / 871 / 73 / 35 seconds
+
+Why the IOPS fall: with the earlier patch alone and with both, the
+writers dirty and write the same 49-50GB in 15 seconds.
+
+The earlier patch alone does 2.2-3.4 write()s per dirtied page, both
+patches 1.6-1.8.  Uniform random writes with 0.37 of the file dirty give
+1.58, so the extra writes are rewrites of pages which were still dirty.
+
+One sequential writer, 512M memcg
+ - 2G write: 6430 / 6430 / 3158 / 3163 MB/s
+ - 15 s run: 3944 / 3379 / 3992 / 3958 MB/s
+ - with one writer per wb the rate never settles within 2x on any
+   kernel, and ends at 1888 / 71 / 896 / 307MB/s against write_bw of
+   4310 / 1372 / 3768 / 3712MB/s
+
+io.max wbps=200MB/s set at 10 s of a 30 s run
+ - rate within 2x after the cut: never / never / never / 16.8 s
+ - most pages over the memcg limit: 102178 / 102302 / 578 / 327
+
+On a virtio-blk disk throttled to 200MB/s, with the whole series and
+Liz Fong-Jones's patches applied, the rate followed an io.max cut to
+50MB/s in 4.3 and 4.8 seconds, against 10.5 and 9.8 seconds on mm-new.
+
+With the same patches the rate settled in 5.0-7.6 seconds on the RAM
+disk and 7.0-9.1 seconds on the virtio-blk disk, 4 runs each.
+
+Adding this patch to the earlier one
+ - 64 writers in one memcg: -9% IOPS (above)
+ - 64 memcgs with one writer each, the 1M appends, one sequential
+   writer and OLTP: unchanged
+ - root cgroup writer under vm.dirty_bytes=64M, median of 4: 6889MB/s
+   without, 6846MB/s with
+ - 8 memcgs of 16G, so that the global domain throttles: 14283MB/s
+   without, 14092MB/s with
+
+Without the earlier patch the stale rstat counts can make pos_ratio 0,
+and this patch then steps dirty_ratelimit down to 2-100MB/s.  64 writers
+lost 13% and 47% of their IOPS in two runs.
+
+Without cgroup writeback and on cgroup v1 there is no memcg domain, so
+the code this patch changes is not reached for them.
+
+Checked with CONFIG_CGROUP_WRITEBACK=n, on the 20 MB/s disk with 64
+random 4k writers in the root cgroup and vm.dirty_bytes set.  Three runs
+without the series, and with it:
+ - IOPS: 8303, 7886, 8030 and 8247, 8062, 8073 (job set one); 56128,
+   52873, 55972 and 55963, 53271, 56587 (job set two)
+ - p99 write latency: 208.7 ms in every run
+ - dd of 4G: 210 MB/s in every run
+
+Limits
+ - with a single writer per wb dirty_ratelimit can still decay to near
+   zero while a small memcg limit holds the writer: a writer held at the
+   limit dirties at write_bw, so the update carries no new information
+ - the writer still ran at the device's speed.  With the whole series, a
+   lone writer on 200MB/s and 20MB/s disks had equal throughput and a
+   worst write latency of 21ms against 2444ms, and 677ms against 11275ms
+ - under a dirty limit too small for its writers the rate fell towards
+   zero, and took about 25 seconds to climb back once the limit was
+   raised, though the writers ran at full speed within a second
+
+Not tested: other architectures, PREEMPT_RT.

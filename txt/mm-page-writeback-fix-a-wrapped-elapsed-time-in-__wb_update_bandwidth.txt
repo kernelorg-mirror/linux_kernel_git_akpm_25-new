@@ -1,0 +1,66 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: mm/page-writeback: fix a wrapped elapsed time in __wb_update_bandwidth()
+Date: Sun, 20 Dec 2026 12:00:00 -0800
+
+With several tasks writing to one wb, __wb_update_bandwidth() can compute
+a negative elapsed time, which wraps to a huge unsigned value, and zero
+the wb's write_bandwidth and dirty_rate.
+
+avg_write_bandwidth then falls to 1 page/s and takes seconds to recover,
+and dirty throttling works from that estimate meanwhile.
+
+__wb_update_bandwidth() reads jiffies before taking wb->list_lock.  An
+updater which sampled later can take the lock first and store its later
+"now" in wb->bw_time_stamp.
+
+Then "now - wb->bw_time_stamp" wraps, and the max(..., 1UL) does not
+catch it.  This came in when the lock moved into the function.
+
+Read jiffies after taking the lock.
+
+With four tasks dirtying one memcg's writeback and a test-only 50ms delay
+held under wb->list_lock, 3 of 24 bandwidth updates computed
+elapsed=18446744073709551580 (-36 jiffies).  The patch removes them.
+They were not seen in 1427 updates without the delay.
+
+Fixes: 45a2966fd641 ("writeback: fix bandwidth estimate for spiky workload")
+Cc: Jan Kara <jack@suse.cz>
+Cc: "Matthew Wilcox (Oracle)" <willy@infradead.org>
+---
+Tested on x86_64, 64 CPUs, with KASAN and lockdep, before and after the
+patch.  Four writers in one 512M memcg on ext4, 25 seconds, 20 windows of
+a test-only 50ms delay per case.
+
+Wrapped elapsed times and updates
+                                       without       with
+ delay held under list_lock         7 of 209       0 of 200
+ delay taken just before the lock   8 of 219       0 of 195
+ write_bw == 0 lines in the
+   bdi_dirty_ratelimit trace         3 and 13       0 and 0
+ windows with another updater met   19/20, 20/20  19/20, 20/20
+
+Without the patch the wrapped values were -2 to -72 jiffies, and
+write_bandwidth and dirty_rate read 0 afterwards.  The other updater was
+the flusher or another writer, and it took the lock inside the delay
+window or right behind the hold, which is the order the race needs.
+
+With the patch the windows were met as often and nothing wrapped.
+wb_bandwidth_estimate_start() with a 50ms delay, 10 windows, next to a
+concurrent writer: 0 wraps.  Whether it moves the stamp backwards was
+not checked.
+
+Without the delay, on the plain kernels: 0 write_bw == 0 lines with and
+without the patch.
+
+With CONFIG_CGROUP_WRITEBACK=n, KASAN and lockdep, 64 random writers on
+the 200 MB/s disk and a 50 ms test delay before the lock: another updater
+moved the stamp during the delay 2421 times, 1337 of them within 20
+seconds.
+
+The time read under the lock was never earlier than the stamp.
+
+Performance, all three race fixes together: 64 writers in one 2G memcg,
+2 runs each, 1.47M, 1.39M IOPS without and 1.49M, 1.42M with.
+
+The patch moves one load of jiffies under a lock which the function
+takes anyway.
