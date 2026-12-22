@@ -110,9 +110,15 @@ Stale counts let them rewrite dirty pages at memory speed, unthrottled.
 Enforcing the limit holds them to the speed of writeback, 205MB/s here.
 
 The patch in [1], which flushes rstat before the first sleep, leaves 6921
-such pauses in the PostgreSQL test.  The cost is one per-cpu add per
-memcg level per count change, and 1.8% of CPU time in
-mem_cgroup_wb_stats() with 64 writers in one memcg.
+such pauses in the PostgreSQL test.
+
+The cost here is a walk to the root on every file, dirty and writeback
+count change, one per-cpu add per level, where memcg_rstat_updated() can
+stop early.  mem_cgroup_wb_stats() now sums over all possible CPUs.
+
+That sum took 1.8% of CPU time with 64 writers in one memcg.  struct
+memcg_vmstats_percpu stays 1344 bytes: the three longs fit in padding.
+cgroup v1 has no wb per memcg, so it does not do the counting.
 
 Link: https://lore.kernel.org/20261218220842.97513-1-vdubeyko@coreweave.com [1]
 Link: https://lore.kernel.org/20240118184235.618164-1-shakeelb@google.com [2]
@@ -130,6 +136,7 @@ Cc: Muchun Song <muchun.song@linux.dev>
 Cc: Roman Gushchin <roman.gushchin@linux.dev>
 Cc: Shakeel Butt <shakeel.butt@linux.dev>
 Cc: Tejun Heo <tj@kernel.org>
+Cc: <stable+noautosel@kernel.org> # enforces dirty limits, which slows some loads
 ---
 Tested on x86_64: 64 CPUs, 32G, XFS on a 12G RAM disk and on a virtio-blk
 disk throttled to 200MB/s (204-212MB/s measured through XFS).
@@ -194,19 +201,28 @@ The virtual machine had no paravirtual spinlocks, so spinlocks were
 test-and-set.  Rows with heavy lock contention (the 64-writer rows) have
 not been repeated with queued spinlocks.
 
-cgroup v1 (memory.limit_in_bytes) and a kernel without cgroup writeback
- - the counters also run for v1 memcgs and nothing reads them there; the
-   Percpu memory after 200 v1 memcgs was 71424 kB with and without the
-   patch, and the counter code is below what that figure resolves
- - 2G sequential writes and 64 random 4k writers in a v1 memcg with 512M
-   and 2G limits, on the RAM disk and the 200MB/s disk, two runs each:
-   equal within noise (64 random writers, RAM disk, 2G limit: 6.6M IOPS
-   with and without)
- - with CONFIG_CGROUP_WRITEBACK=n the counter code is compiled out:
-   __mod_memcg_lruvec_state() is identical with and without the patch
+cgroup v1 (memory.limit_in_bytes)
+ - the counting is skipped: 39 traced calls saw all three sums at 0
+   while rstat counted 83200 dirty pages
+ - Percpu memory for 200 v1 memcgs: 39936 kB without all of this
+   writeback work, 40704 kB with it
+ - 64 random writers in a 2G v1 memcg, two runs: 64k and 82k IOPS
+   without, 81k and 51k with; the runs differ by more than the kernels
 
-KASAN, lockdep and failslab on a v1 kernel: removal of a memcg with
-dirty and writeback pages in flight, six levels of nested memcgs, and
-sync under failing allocations gave no report.
+With CONFIG_CGROUP_WRITEBACK=n the counter code is compiled out:
+__mod_memcg_lruvec_state() is identical with and without the patch.
+
+Repeated on a newer tree, with all of this writeback work applied
+ - KASAN and lockdep: the counts equalled rstat's after dirtying, NUMA
+   migration, CPU offline and online, rmdir and MGLRU, at up to 16 levels
+   of memcg, with no negative sum and no kernel report
+ - 2G write into a 512M memcg, 20 runs: without, every run stalled, with
+   the memcg's dirty count stuck at 128512 pages against a true value near
+   260; with, no stuck count in any run
+ - 1G sequential write into a 512M memcg: 5.8-6.5GB/s without, 2.9-3.0GB/s
+   with, which is the enforced limit (one run without gave 0.43GB/s)
+ - 64 memcgs with one random writer each: 6.81M IOPS without, 6.77-6.79M
+   with
+ - the 1M append test saw no append over 100ms this time, with or without
 
 Not tested: other architectures, PREEMPT_RT.

@@ -1,0 +1,54 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: mm/memcontrol: don't OOM-kill a charging task while writeback could make room
+Date: Tue, 22 Dec 2026 03:19:52 -0800
+
+When memory.max is lowered below the dirty page cache of a memcg whose
+tasks are still allocating, one of them is OOM-killed by its own charge.
+With writers running this killed one task per run, in 3 runs of 3.
+
+try_charge_memcg() invokes the OOM killer after 16 reclaim calls which
+free nothing.  cgroup2 reclaim does not wait for writeback, so with only
+dirty and writeback pages left to reclaim these pass in milliseconds.
+
+"mm/memcontrol: don't OOM-kill when memory.max is lowered below dirty
+memory" taught the memory.max writer to wait for writeback.  That moved
+the kill from the writer to the charge path.
+
+Make the charge path wait in the same way.  When reclaim freed nothing
+and the memcg's dirty and writeback pages could make room for the charge,
+sleep for 100ms and retry, and use up a retry only once a second.
+
+A charge thus waits for about 16 seconds of failing reclaim before the OOM
+killer runs.  A charge which dirty and writeback pages cannot satisfy is
+not delayed, nor is a dying task or a charge which may not block.
+
+memcg_limit_reclaim_failed() now takes the number of pages which must be
+freed, so that a charge can ask for the room it needs.
+
+GFP_NOFS charges wait too.  XFS and btrfs charge page cache that way, and
+those writers are the tasks being killed.  If such a task holds something
+writeback needs, it stalls for the 16 seconds and then OOMs as before.
+
+cgroup v1 is not changed: its reclaim waits for writeback itself.
+
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Michal Hocko <mhocko@kernel.org>
+Cc: Muchun Song <muchun.song@linux.dev>
+Cc: Roman Gushchin <roman.gushchin@linux.dev>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Tejun Heo <tj@kernel.org>
+---
+Not compiled or run.  Checked only that it applies on top of
+"mm/memcontrol: don't wait indefinitely for trickling writeback below a
+lowered limit".
+
+Things to look at
+ - the wait sits in try_charge_memcg()'s slow path, after reclaim and the
+   stock drain have both failed; the fast path gains one stack variable
+ - a real OOM costs one forced stats flush for each of its 17 failed
+   reclaim calls, per charging task
+ - the sleeps are accounted as memory pressure stalls (PSI)
+ - the static forward declaration can go if memcg_limit_reclaim_failed()
+   is moved above try_charge_memcg() in the patch which adds it
+
+No Fixes: tag: cgroup2 charges have never waited for writeback.

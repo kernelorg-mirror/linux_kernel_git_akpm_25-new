@@ -1,0 +1,179 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: mm/memcontrol: don't OOM-kill a charging task while writeback could make room
+Date: Tue, 22 Dec 2026 03:19:52 -0800
+
+When memory.max is lowered below the dirty page cache of a memcg whose
+tasks are still allocating, one of them is OOM-killed by its own charge.
+With writers running this killed one task per run, in 3 runs of 3.
+
+try_charge_memcg() invokes the OOM killer after 16 reclaim calls which
+free nothing.  cgroup2 reclaim does not wait for writeback, so with only
+dirty and writeback pages left to reclaim these pass in milliseconds.
+
+"mm/memcontrol: don't OOM-kill when memory.max is lowered below dirty
+memory" taught the memory.max writer to wait for writeback.  That moved
+the kill from the writer to the charge path.
+
+Make the charge path wait in the same way.  When reclaim freed nothing
+and the memcg's dirty and writeback pages could make room for the charge,
+sleep for 100ms and retry, and use up a retry only once a second.
+
+A charge thus waits for about 16 seconds of failing reclaim before the OOM
+killer runs.  A charge which dirty and writeback pages cannot satisfy is
+not delayed, nor is a dying task or a charge which may not block.
+
+memcg_limit_reclaim_failed() now takes the number of pages which must be
+freed, so that a charge can ask for the room it needs.
+
+GFP_NOFS charges wait too.  XFS and btrfs charge page cache that way, and
+those writers are the tasks being killed.  If such a task holds something
+writeback needs, it stalls for the 16 seconds and then OOMs as before.
+
+cgroup v1 is not changed: its reclaim waits for writeback itself.
+
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Michal Hocko <mhocko@kernel.org>
+Cc: Muchun Song <muchun.song@linux.dev>
+Cc: Roman Gushchin <roman.gushchin@linux.dev>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Tejun Heo <tj@kernel.org>
+---
+Not compiled or run.  Checked only that it applies on top of
+"mm/memcontrol: don't wait indefinitely for trickling writeback below a
+lowered limit".
+
+Things to look at
+ - the wait sits in try_charge_memcg()'s slow path, after reclaim and the
+   stock drain have both failed; the fast path gains one stack variable
+ - a real OOM costs one forced stats flush for each of its 17 failed
+   reclaim calls, per charging task
+ - the sleeps are accounted as memory pressure stalls (PSI)
+ - the static forward declaration can go if memcg_limit_reclaim_failed()
+   is moved above try_charge_memcg() in the patch which adds it
+
+No Fixes: tag: cgroup2 charges have never waited for writeback.
+
+ mm/memcontrol.c |   62 +++++++++++++++++++++++++++++++++++++---------
+ 1 file changed, 50 insertions(+), 12 deletions(-)
+
+--- a/mm/memcontrol.c~mm-memcontrol-dont-oom-kill-a-charging-task-while-writeback-could-make-room
++++ a/mm/memcontrol.c
+@@ -2854,6 +2854,36 @@ static void memcg_enforce_high(struct me
+ 		__mem_cgroup_handle_over_high(gfp_mask);
+ }
+ 
++static bool memcg_limit_reclaim_failed(struct mem_cgroup *memcg,
++				       unsigned long excess,
++				       unsigned long *next_tick);
++
++/*
++ * Reclaim for a charge of @nr_pages to @memcg freed nothing.  Return true if
++ * the charge is to be retried without using up one of its retries.
++ */
++static bool memcg_charge_wait_writeback(struct mem_cgroup *memcg,
++					unsigned int nr_pages,
++					unsigned long *next_tick)
++{
++	unsigned long usage = page_counter_read(&memcg->memory);
++	unsigned long max = READ_ONCE(memcg->memory.max);
++	unsigned long pflags;
++	bool failed;
++
++	/* cgroup1 reclaim waits for writeback itself */
++	if (!cgroup_subsys_on_dfl(memory_cgrp_subsys) || task_is_dying())
++		return false;
++	if (usage + nr_pages <= max)
++		return true;
++
++	psi_memstall_enter(&pflags);
++	failed = memcg_limit_reclaim_failed(memcg, usage + nr_pages - max,
++					    next_tick);
++	psi_memstall_leave(&pflags);
++	return !failed;
++}
++
+ static int try_charge_memcg(struct mem_cgroup *memcg, gfp_t gfp_mask,
+ 			    unsigned int nr_pages)
+ {
+@@ -2868,6 +2898,7 @@ static int try_charge_memcg(struct mem_c
+ 	bool raised_max_event = false;
+ 	unsigned long pflags;
+ 	bool allow_spinning = gfpflags_allow_spinning(gfp_mask);
++	unsigned long next_tick = 0;
+ 	int ret = 0;
+ 
+ retry:
+@@ -2944,6 +2975,8 @@ retry:
+ 	if (!drained) {
+ 		drain_all_stock(mem_over_limit);
+ 		drained = true;
++		/* Runs once, before the retries below are counted */
++		next_tick = jiffies;
+ 		goto retry;
+ 	}
+ 
+@@ -2961,6 +2994,14 @@ retry:
+ 	if (nr_reclaimed && nr_pages <= (1 << PAGE_ALLOC_COSTLY_ORDER))
+ 		goto retry;
+ 
++	/*
++	 * Don't OOM-kill while writeback could make the room.  A retry is
++	 * used up at most once a second while this waits.
++	 */
++	if (!nr_reclaimed &&
++	    memcg_charge_wait_writeback(mem_over_limit, nr_pages, &next_tick))
++		goto retry;
++
+ 	if (nr_retries--)
+ 		goto retry;
+ 
+@@ -5060,22 +5101,17 @@ static ssize_t memory_low_write(struct k
+ }
+ 
+ /*
+- * Reclaim towards a lowered limit freed nothing.  cgroup2 reclaim does not
+- * wait for writeback, so if dirty and writeback pages could bring the usage
+- * down to @limit, give writeback some time.  Return true if this failure
++ * Reclaim freed nothing and the usage must fall by @excess pages.  cgroup2
++ * reclaim does not wait for writeback, so if dirty and writeback pages could
++ * cover @excess, give writeback some time.  Return true if this failure
+  * counts against the caller's retries.
+  */
+ static bool memcg_limit_reclaim_failed(struct mem_cgroup *memcg,
+-				       unsigned long limit,
++				       unsigned long excess,
+ 				       unsigned long *next_tick)
+ {
+-	unsigned long usage = page_counter_read(&memcg->memory);
+ 	bool tick = time_after_eq(jiffies, *next_tick);
+-	unsigned long excess, dirty, writeback;
+-
+-	if (usage <= limit)
+-		return false;
+-	excess = usage - limit;
++	unsigned long dirty, writeback;
+ 
+ 	/*
+ 	 * The counts can be seconds old.  That is close enough to keep
+@@ -5167,7 +5203,8 @@ static ssize_t memory_high_write(struct
+ 					GFP_KERNEL, MEMCG_RECLAIM_MAY_SWAP, NULL);
+ 
+ 		if (!reclaimed &&
+-		    memcg_limit_reclaim_failed(memcg, high, &next_tick) &&
++		    memcg_limit_reclaim_failed(memcg, nr_pages - high,
++					       &next_tick) &&
+ 		    !nr_retries--)
+ 			break;
+ 	}
+@@ -5233,7 +5270,8 @@ static ssize_t memory_max_write(struct k
+ 		if (nr_reclaims) {
+ 			if (!try_to_free_mem_cgroup_pages(memcg, nr_pages - max,
+ 					GFP_KERNEL, MEMCG_RECLAIM_MAY_SWAP, NULL) &&
+-			    memcg_limit_reclaim_failed(memcg, max, &next_tick))
++			    memcg_limit_reclaim_failed(memcg, nr_pages - max,
++						       &next_tick))
+ 				nr_reclaims--;
+ 			continue;
+ 		}
+_
