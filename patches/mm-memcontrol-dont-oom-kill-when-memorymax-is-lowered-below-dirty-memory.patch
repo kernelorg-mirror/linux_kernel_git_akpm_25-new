@@ -1,85 +1,22 @@
 From: Andrew Morton <akpm@linux-foundation.org>
 Subject: mm/memcontrol: don't OOM-kill when memory.max is lowered below dirty memory
-Date: Sun, 20 Dec 2026 12:00:00 -0800
+Date: Mon, 21 Dec 2026 14:23:41 -0800
 
-Patch series "mm/memcg: wait for writeback when shrinking memory.max and
-memory.high".
+Lowering memory.max below a memcg's dirty page cache can OOM-kill its
+tasks while writeback would bring the usage down.
 
-When the user lowers a memcg's memory.max with !O_NONBLOCK,
-memory_max_write() can burn through its 16 retries in 30ms then start
-killing processes in the container.  It shouldn't - it should start
-writeback when needed and wait for writeback/reclaim to bring the memcg
-below the new memory.max.
+memory_max_write() OOM-kills after 16 reclaim calls which free nothing,
+and cgroup2 reclaim does not wait for writeback, so these pass in
+milliseconds.  While the memcg's dirty and writeback pages could cover the
+excess, sleep between the calls and count at most one failure a second.
 
-memory_high_write() has the same problem.  It gives up after the same 16
-reclaim calls and returns with the usage still above the new memory.high.
+reclaim_throttle() is not used for the sleep: it returns at once for
+io_uring workers and other PF_USER_WORKER tasks, which would then spin.
 
-Reclaim skips dirty and writeback folios, and cgroup2 does not wait for
-them.  So the 16 failed reclaim calls pass in about 30ms, long before
-the first writeback completes.
-
-Nobody starts the writeback for the memcg either, because the task
-writing the limit dirties nothing and is never throttled in
-balance_dirty_pages().
-
-Michal Hocko asked for this when the memory.high retries were added [1]:
-"if this is really about dirty memory then we should probably be more
-pro-active in flushing it".
-
-With the patches, 64 stopped writers holding 2.1G of dirty cache on a
-20 MB/s disk are no longer killed when memory.max goes to 1G (64 kills
--> 0).  400M of dirty cache under an 800M limit is no longer killed
-after 0.03s: the write takes 12s, which is what the disk needs.
-
-The series is four patches.
-
-"mm/page-writeback: queue cgroup writeback through
-wb_start_writeback_pages()" only merges the new helper with an existing
-function, and is kept separate so that it can be reviewed on its own.
-
-"mm/page-writeback: stop warning when a writeback work cannot be allocated"
-adds __GFP_NOWARN to the work allocation of both callers, and is to be
-folded into the first two.
-
-Link: https://lore.kernel.org/20191023065949.GD754@dhcp22.suse.cz [1]
-
-
-This patch (of 4):
-
-64 stopped writers holding 2.1G of mostly dirty cache on a 20 MB/s disk
-lost between 4 and 64 of their tasks to "echo 1G > memory.max".  The OOM
-killer ran 30ms into the write, while the cache was still being written
-back.
-
-memory_max_write() allows 16 failed reclaim calls.  They return within
-microseconds and pass long before the first writeback completes.
-
-Restore the count when reclaim makes progress.  That is what the page
-allocator does, and a write which makes progress should not be killed
-for earlier failures.
-
-If dirty and writeback pages could bring the usage down to the limit,
-queue writeback of the shortfall on the memcg's own wbs, instead of
-waking every flusher.
-
-The shortfall is the excess less the pages already under writeback, and
-the work is split between the memcg's wbs by their dirty pages.
-
-Then sleep until writeback completes, and count a failure at most once a
-second.  OOM now takes about 15 seconds without progress, and a memcg
-with nothing to write back is still killed at once.
-
-The writeback is queued with a new reason, WB_REASON_MEMCG_SHRINK, so
-that the tracepoints say why it was started.
-
-Without cgroup writeback a memcg's dirty pages cannot be told apart per
-bdi, so the shortfall is split between the bdis by their dirty pages.
-That configuration needs CONFIG_BLOCK=n now that MEMCG selects
-BLK_CGROUP.
-
-There reclaim itself waits for writeback of folios marked for reclaim
-(writeback_throttling_sane() is false), so a device that makes no
-progress blocks the write rather than OOM-killing, as before.
+Wake the flushers once a second while too little is under writeback, and
+restore the retries when the usage reaches a new low, so that writeback
+which is making progress is not cut off.  Once the retries have run out
+they are not restored, and OOM kills go on as before.
 
 Fixes: b6e6edcfa405 ("mm: memcontrol: reclaim and OOM kill when shrinking memory.max below usage")
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
@@ -88,401 +25,91 @@ Cc: Michal Hocko <mhocko@kernel.org>
 Cc: Shakeel Butt <shakeel.butt@linux.dev>
 Cc: <stable@vger.kernel.org>
 ---
-Tested on x86_64: 64 CPUs, two NUMA nodes, 32G, cgroup2, XFS, a
-performance config without debug options, CONFIG_CPA_DEBUG off.  The
-disks were virtio-blk, throttled to 20MB/s and 200MB/s, and a RAM disk.
+Not compiled or run.  Checked only that it applies.
 
-64 stopped writers, 2.1G of mostly dirty cache, 20 MB/s disk, memory.max
-set to 1G
-                              without             with
- kills                         64                  0
- time of the write             3.7 s (killed)      35.1 s
- pages written during it       -                   733 MB
- the same with MGLRU           64                  0
+ mm/memcontrol.c |   57 +++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 56 insertions(+), 1 deletion(-)
 
-The 35 seconds is what the disk needs for the excess.  Earlier runs of
-the same case without the patch killed 33, 64 and 4 tasks.
-
-400M of dirty cache and 600M of anon in a memcg, memory.max 800M
- - without: 1 kill after 0.03 s
- - with: 0 kills, the write takes 12.4 s
- - with the dirty thresholds raised so that nothing else writes: 0
-   kills in 4.95 s, and one work of 53336 pages was queued for an excess
-   of about 54000, which wrote 53336 pages
- - an earlier revision which added 25% to the request queued 66647 pages
-   for the same excess and wrote 67584; dropping the 25% cost nothing
-
-Cases which must still be killed
- - anon which cannot be reclaimed: killed after 0.02 s, no writeback
-   queued
- - dirty pages which cannot be written (io.max 4096 B/s): killed after
-   22 seconds
-
-Counting the dirty pages: the memcg's NR_FILE_DIRTY equalled the sum of
-its wbs' WB_RECLAIMABLE in every run logged (the largest difference was
-49164 against 49152 pages), so the split uses the memcg counter.
-
-Fault injection: the work allocation forced to fail once, then every
-time.  Once: the write took 9.7 s with 0 kills and the next round queued
-the work.  Every time (4 failures): 9.4 s, 0 kills, because reclaim and
-the periodic writeback finished the job.
-
-Debug kernel: the same runs with KASAN, lockdep and failslab gave no
-report.  Every exit of memory_max_write() was reached: a signal, rmdir of
-the memcg, a superseded limit, no victim and O_NONBLOCK.
-
-Performance of the write itself, two runs each, without / with
- - RAM disk: 0.61 s and 0.69 s / 0.35 s and 0.34 s
- - 200 MB/s disk: 7.6 s and 7.6 s / 6.0 s and 5.9 s
-
-Not fixed: memory.max written while other writers keep dirtying can
-still OOM-kill through try_charge_memcg(), which is not changed.  Each
-failed round queues another work while an earlier one is pending; 13
-works in the 64-writer run, with no ill effect seen.
-
-Eight memcgs with one writer each, memory.max lowered in all: 0 kills,
-every write returned in 0.18 to 0.5 s.  Only one needed a writeback
-round, so two overlapping walks of the bdi list were not shown.
-
-A signal, removal and a superseding write during the wait, with
-CONFIG_CGROUP_WRITEBACK=y
- - SIGTERM: the write returned 1.02 s later, 0 kills
- - rmdir of the memcg: returned after 0.08 s, the write ended 0.02 s
-   after it
- - a second write of another limit: the first returned 1.02 s later
- - O_NONBLOCK: returned in 13 ms with no wait events
-
-A disk which writes nothing (4 KB/s), with CONFIG_CGROUP_WRITEBACK=y:
-the OOM killer ran once after 16.4 s.  If the memcg's only dirtier is
-gone, oom_kill stays 0 ("no killable processes") after 25.9 s.
-
-cgroup v1 (memory.limit_in_bytes), without the series and with it
- - memory_max_write(), memory_high_write(), memcg_limit_wait_writeback()
-   and wb_start_writeback_pages() were never entered from v1 (0 kprobe
-   hits), and the reclaim options never carried the new bit
- - 64 stopped writers, 1.3G of dirty cache, limit lowered to 1G: 56.68 s
-   and 56.84 s, 0 kills
- - 400M dirty and 600M anon, limit 800M: 6.37 s and 6.33 s, 0 kills
- - the same with 8 running writers: 65.38 s and 66.26 s, 0 kills
- - 1.5G of anon only: 0.47 s and 0.43 s, 0 kills
- - with KASAN and lockdep: 0 reports in any of them
-
-CONFIG_CGROUP_WRITEBACK=n, without the series and with it.  MEMCG
-selects BLK_CGROUP, so the option was cleared with a test-only Kconfig
-change
- - 64 stopped writers, 2G, 20 MB/s disk, limit lowered to 1G: 67.07 s
-   and 66.92 s, 0 kills
- - 400M dirty and 600M anon, limit 800M: 6.37 s and 10.32 s, 0 kills;
-   53732 pages were queued for an excess of about 54000, and the reclaim
-   call made no VMSCAN_THROTTLE_WRITEBACK throttles
- - a neighbouring memcg's dirty data on another disk: 200 MB flushed
-   without the series, 52 MB with it
- - dirty data of an older neighbour on the same disk: 37.34 s and
-   21.35 s, 103888 pages in 9 works over 6 rounds, 0 kills
- - 16 loop devices: 11.52 s, 130 works over 16 bdis in 8 rounds, 0 kills
- - unkillable anon: killed after 0.02 s, as before
- - the problem did not occur without the series in this configuration,
-   which never killed in any run
- - a disk which writes nothing: the write blocks in reclaim with 0
-   kills, as the code of the base kernel does.  That case was not run
-   without the series, so the comparison rests on the code
-
-Failslab on the work allocation, once and always, with KASAN and lockdep:
-CONFIG_CGROUP_WRITEBACK=n 10.7 s and 29.5 s (32 faults), =y 11.7 s and
-15.1 s.  0 kills and 0 reports in all four.
-
-Every added branch of the new code was reached, with CONFIG_BLOCK=n only
-compiled.  The branch where writeback already covers the excess was
-reached by staging 400M of writeback with sync_file_range().
-
-Not tested: other architectures, CONFIG_BLOCK=n beyond a build.
-
- fs/fs-writeback.c                |   30 ++++++
- include/linux/backing-dev-defs.h |    1 
- include/linux/writeback.h        |    2 
- include/trace/events/writeback.h |    3 
- mm/internal.h                    |    1 
- mm/memcontrol.c                  |  127 ++++++++++++++++++++++++++++-
- mm/vmscan.c                      |    4 
- mm/vmscan.h                      |    3 
- 8 files changed, 167 insertions(+), 4 deletions(-)
-
---- a/fs/fs-writeback.c~mm-memcontrol-dont-oom-kill-when-memorymax-is-lowered-below-dirty-memory
-+++ a/fs/fs-writeback.c
-@@ -1384,6 +1384,36 @@ static void wb_start_writeback(struct bd
- }
- 
- /**
-+ * wb_start_writeback_pages - start writeback of some of a wb's dirty pages
-+ * @wb: bdi_writeback to write back
-+ * @nr_pages: the most pages to write
-+ * @reason: reason why writeback is started
-+ *
-+ * Unlike wb_start_writeback(), which writes all dirty pages, this queues a
-+ * work for at most @nr_pages pages.  Nothing is queued if the allocation of
-+ * the work fails.
-+ */
-+void wb_start_writeback_pages(struct bdi_writeback *wb, long nr_pages,
-+			      enum wb_reason reason)
-+{
-+	struct wb_writeback_work *work;
-+
-+	if (!wb_has_dirty_io(wb))
-+		return;
-+
-+	work = kzalloc_obj(*work, GFP_NOWAIT);
-+	if (!work)
-+		return;
-+
-+	work->nr_pages = nr_pages;
-+	work->sync_mode = WB_SYNC_NONE;
-+	work->range_cyclic = 1;
-+	work->reason = reason;
-+	work->auto_free = 1;
-+	wb_queue_work(wb, work);
-+}
-+
-+/**
-  * wb_start_background_writeback - start background writeback
-  * @wb: bdi_writback to write from
-  *
---- a/include/linux/backing-dev-defs.h~mm-memcontrol-dont-oom-kill-when-memorymax-is-lowered-below-dirty-memory
-+++ a/include/linux/backing-dev-defs.h
-@@ -58,6 +58,7 @@ enum wb_reason {
- 	WB_REASON_FORKER_THREAD,
- 	WB_REASON_FOREIGN_FLUSH,
- 	WB_REASON_DONTCACHE,
-+	WB_REASON_MEMCG_SHRINK,
- 
- 	WB_REASON_MAX,
- };
---- a/include/linux/writeback.h~mm-memcontrol-dont-oom-kill-when-memorymax-is-lowered-below-dirty-memory
-+++ a/include/linux/writeback.h
-@@ -186,6 +186,8 @@ void sync_inodes_sb(struct super_block *
- void wakeup_flusher_threads(enum wb_reason reason);
- void wakeup_flusher_threads_bdi(struct backing_dev_info *bdi,
- 				enum wb_reason reason);
-+void wb_start_writeback_pages(struct bdi_writeback *wb, long nr_pages,
-+			      enum wb_reason reason);
- void inode_wait_for_writeback(struct inode *inode);
- void inode_io_list_del(struct inode *inode);
- 
---- a/include/trace/events/writeback.h~mm-memcontrol-dont-oom-kill-when-memorymax-is-lowered-below-dirty-memory
-+++ a/include/trace/events/writeback.h
-@@ -45,7 +45,8 @@
- 	EM( WB_REASON_FS_FREE_SPACE,		"fs_free_space")	\
- 	EM( WB_REASON_FORKER_THREAD,		"forker_thread")	\
- 	EM( WB_REASON_FOREIGN_FLUSH,		"foreign_flush")	\
--	EMe(WB_REASON_DONTCACHE,		"dontcache")
-+	EM( WB_REASON_DONTCACHE,		"dontcache")		\
-+	EMe(WB_REASON_MEMCG_SHRINK,		"memcg_shrink")
- 
- WB_WORK_REASON
- 
---- a/mm/internal.h~mm-memcontrol-dont-oom-kill-when-memorymax-is-lowered-below-dirty-memory
-+++ a/mm/internal.h
-@@ -72,6 +72,7 @@ unsigned long lruvec_lru_size(struct lru
- 
- #define MEMCG_RECLAIM_MAY_SWAP (1 << 1)
- #define MEMCG_RECLAIM_PROACTIVE (1 << 2)
-+#define MEMCG_RECLAIM_NO_WAKE_FLUSHERS (1 << 3)
- enum {
- 	MIN_SWAPPINESS = 0,
- 	MAX_SWAPPINESS = 200,
 --- a/mm/memcontrol.c~mm-memcontrol-dont-oom-kill-when-memorymax-is-lowered-below-dirty-memory
 +++ a/mm/memcontrol.c
-@@ -4126,6 +4126,47 @@ void mem_cgroup_flush_foreign(struct bdi
- 	}
- }
- 
-+/*
-+ * Write back about @nr_pages of @memcg's dirty pages, which are @dirty in
-+ * total.  Each wb gets a share proportional to what it holds, so the total
-+ * stays at @nr_pages however many wbs the subtree has.
-+ *
-+ * memcg->cgwb_list is not used: it is under cgwb_lock, and wb_queue_work()
-+ * re-enables interrupts when it drops the wb's work_lock.  The bdi's wb tree
-+ * is walked under RCU instead, and wb_get_lookup() takes a reference, which
-+ * keeps the wb from being freed while the work is queued.
-+ */
-+static void mem_cgroup_start_writeback(struct mem_cgroup *memcg,
-+				       unsigned long nr_pages,
-+				       unsigned long dirty)
-+{
-+	struct mem_cgroup *iter;
-+
-+	for_each_mem_cgroup_tree(iter, memcg) {
-+		struct backing_dev_info *bdi;
-+
-+		rcu_read_lock();
-+		list_for_each_entry_rcu(bdi, &bdi_list, bdi_list) {
-+			struct bdi_writeback *wb;
-+			unsigned long wb_dirty;
-+
-+			if (!bdi_has_dirty_io(bdi))
-+				continue;
-+			wb = wb_get_lookup(bdi, &iter->css);
-+			if (!wb)
-+				continue;
-+			wb_dirty = wb_stat_sum(wb, WB_RECLAIMABLE);
-+			if (wb_dirty)
-+				wb_start_writeback_pages(wb,
-+					mult_frac(nr_pages, wb_dirty,
-+						  max(dirty, wb_dirty)),
-+					WB_REASON_MEMCG_SHRINK);
-+			wb_put(wb);
-+		}
-+		rcu_read_unlock();
-+	}
-+}
-+
- #else	/* CONFIG_CGROUP_WRITEBACK */
- 
- static int memcg_wb_domain_init(struct mem_cgroup *memcg, gfp_t gfp)
-@@ -4141,6 +4182,45 @@ static void memcg_wb_domain_size_changed
- {
- }
- 
-+/*
-+ * Without cgroup writeback a memcg's dirty pages are on the bdis' own wbs
-+ * together with everyone else's, so @dirty cannot be split by bdi.  Split
-+ * @nr_pages in proportion to each bdi's dirty pages instead, so the total
-+ * stays at @nr_pages however many bdis there are.
-+ */
-+static void mem_cgroup_start_writeback(struct mem_cgroup *memcg,
-+				       unsigned long nr_pages,
-+				       unsigned long dirty)
-+{
-+	struct backing_dev_info *bdi;
-+	unsigned long total = 0, left = nr_pages;
-+
-+	rcu_read_lock();
-+	list_for_each_entry_rcu(bdi, &bdi_list, bdi_list) {
-+		if (wb_has_dirty_io(&bdi->wb))
-+			total += wb_stat_sum(&bdi->wb, WB_RECLAIMABLE);
-+	}
-+
-+	list_for_each_entry_rcu(bdi, &bdi_list, bdi_list) {
-+		unsigned long wb_dirty, share;
-+
-+		if (!left)
-+			break;
-+		if (!wb_has_dirty_io(&bdi->wb))
-+			continue;
-+		wb_dirty = wb_stat_sum(&bdi->wb, WB_RECLAIMABLE);
-+		if (!wb_dirty)
-+			continue;
-+		/* A share rounded down to 0 would never be written */
-+		share = mult_frac(nr_pages, wb_dirty, max(total, wb_dirty));
-+		share = clamp(share, 1UL, left);
-+		wb_start_writeback_pages(&bdi->wb, share,
-+					 WB_REASON_MEMCG_SHRINK);
-+		left -= share;
-+	}
-+	rcu_read_unlock();
-+}
-+
- #endif	/* CONFIG_CGROUP_WRITEBACK */
- 
- /*
-@@ -5055,6 +5135,44 @@ static ssize_t memory_low_write(struct k
+@@ -5059,6 +5059,53 @@ static ssize_t memory_low_write(struct k
  	return nbytes;
  }
  
 +/*
-+ * Reclaim towards a new limit made no progress.  cgroup2 reclaim does not wait
-+ * for writeback, so if writeback could bring the usage down to the limit,
-+ * start it and wait for completions.  Return true if the failure counts
-+ * against the caller's retries.
++ * Reclaim towards a lowered limit freed nothing.  cgroup2 reclaim does not
++ * wait for writeback, so if dirty and writeback pages could bring the usage
++ * down to @limit, give writeback some time.  Return true if this failure
++ * counts against the caller's retries.
 + */
-+static bool memcg_limit_wait_writeback(struct mem_cgroup *memcg,
-+				       unsigned long excess,
-+				       unsigned long *next_retry)
++static bool memcg_limit_reclaim_failed(struct mem_cgroup *memcg,
++				       unsigned long limit,
++				       unsigned long *next_tick)
 +{
-+	unsigned long dirty, writeback;
++	unsigned long usage = page_counter_read(&memcg->memory);
++	bool tick = time_after_eq(jiffies, *next_tick);
++	unsigned long excess, dirty, writeback;
 +
-+	mem_cgroup_flush_stats(memcg);
-+	dirty = memcg_page_state(memcg, NR_FILE_DIRTY);
-+	writeback = memcg_page_state(memcg, NR_WRITEBACK);
-+	if (dirty + writeback < excess)
-+		return true;
++	if (usage <= limit)
++		return false;
++	excess = usage - limit;
 +
 +	/*
-+	 * A failed reclaim call returns within microseconds, so counting each
-+	 * one would use up the retries before the first write completes.
-+	 * Count one failure a second, which gives writeback about 15s to
-+	 * make progress before the OOM killer runs, and sleep between them
-+	 * until some writeback completes.
++	 * The counts can be seconds old.  That is close enough to keep
++	 * waiting, but only fresh ones may give up on writeback or decide the
++	 * once a second step.
 +	 */
-+	if (time_before(jiffies, *next_retry)) {
-+		reclaim_throttle(NODE_DATA(numa_node_id()),
-+				 VMSCAN_THROTTLE_WRITEBACK);
-+		return false;
++	dirty = memcg_page_state(memcg, NR_FILE_DIRTY);
++	writeback = memcg_page_state(memcg, NR_WRITEBACK);
++	if (tick || dirty + writeback < excess) {
++		__mem_cgroup_flush_stats(memcg, true);
++		dirty = memcg_page_state(memcg, NR_FILE_DIRTY);
++		writeback = memcg_page_state(memcg, NR_WRITEBACK);
++		if (dirty + writeback < excess)
++			return true;
 +	}
 +
-+	/* Pages already under writeback are going to complete anyway */
-+	if (writeback < excess)
-+		mem_cgroup_start_writeback(memcg, excess - writeback, dirty);
-+	*next_retry = jiffies + HZ;
-+	return true;
++	/*
++	 * Count a failure and wake the flushers at most once a second, which
++	 * gives writeback about 15 seconds without progress.
++	 */
++	if (tick) {
++		if (writeback < excess)
++			wakeup_flusher_threads(WB_REASON_VMSCAN);
++		*next_tick = jiffies + HZ;
++	}
++	/* Not reclaim_throttle(): that does not sleep for io_uring workers */
++	schedule_timeout_killable(HZ / 10);
++	return tick;
 +}
 +
  static int memory_high_show(struct seq_file *m, void *v)
  {
  	return seq_puts_memcg_tunable(m,
-@@ -5125,6 +5243,7 @@ static ssize_t memory_max_write(struct k
+@@ -5129,6 +5176,7 @@ static ssize_t memory_max_write(struct k
  {
  	struct mem_cgroup *memcg = mem_cgroup_from_css(of_css(of));
  	unsigned int nr_reclaims = MAX_RECLAIM_RETRIES;
-+	unsigned long next_retry = jiffies;
++	unsigned long next_tick = jiffies, lowest = ULONG_MAX;
  	bool drained = false;
  	unsigned long max;
  	int err;
-@@ -5162,8 +5281,12 @@ static ssize_t memory_max_write(struct k
+@@ -5165,9 +5213,16 @@ static ssize_t memory_max_write(struct k
+ 			continue;
  		}
  
++		/* Pages freed can be charged again: a new low is progress */
++		if (nr_reclaims && nr_pages < lowest) {
++			lowest = nr_pages;
++			nr_reclaims = MAX_RECLAIM_RETRIES;
++		}
++
  		if (nr_reclaims) {
--			if (!try_to_free_mem_cgroup_pages(memcg, nr_pages - max,
+ 			if (!try_to_free_mem_cgroup_pages(memcg, nr_pages - max,
 -					GFP_KERNEL, MEMCG_RECLAIM_MAY_SWAP, NULL))
-+			if (try_to_free_mem_cgroup_pages(memcg, nr_pages - max,
-+					GFP_KERNEL, MEMCG_RECLAIM_MAY_SWAP |
-+					MEMCG_RECLAIM_NO_WAKE_FLUSHERS, NULL))
-+				nr_reclaims = MAX_RECLAIM_RETRIES;
-+			else if (memcg_limit_wait_writeback(memcg, nr_pages - max,
-+							    &next_retry))
++					GFP_KERNEL, MEMCG_RECLAIM_MAY_SWAP, NULL) &&
++			    memcg_limit_reclaim_failed(memcg, max, &next_tick))
  				nr_reclaims--;
  			continue;
  		}
---- a/mm/vmscan.c~mm-memcontrol-dont-oom-kill-when-memorymax-is-lowered-below-dirty-memory
-+++ a/mm/vmscan.c
-@@ -2273,7 +2273,7 @@ static void handle_reclaim_writeback(uns
- 	 * the flushers simply cannot keep up with the allocation
- 	 * rate. Nudge the flusher threads in case they are asleep.
- 	 */
--	if (stat->nr_unqueued_dirty == nr_taken) {
-+	if (stat->nr_unqueued_dirty == nr_taken && !sc->no_wake_flushers) {
- 		wakeup_flusher_threads(WB_REASON_VMSCAN);
- 		/*
- 		 * For cgroupv1 dirty throttling is achieved by waking up
-@@ -7332,6 +7332,8 @@ unsigned long try_to_free_mem_cgroup_pag
- 		.may_unmap = 1,
- 		.may_swap = !!(reclaim_options & MEMCG_RECLAIM_MAY_SWAP),
- 		.proactive = !!(reclaim_options & MEMCG_RECLAIM_PROACTIVE),
-+		.no_wake_flushers =
-+			!!(reclaim_options & MEMCG_RECLAIM_NO_WAKE_FLUSHERS),
- 	};
- 	/*
- 	 * Traverse the ZONELIST_FALLBACK zonelist of the current node to put
---- a/mm/vmscan.h~mm-memcontrol-dont-oom-kill-when-memorymax-is-lowered-below-dirty-memory
-+++ a/mm/vmscan.h
-@@ -58,6 +58,9 @@ struct scan_control {
- 	/* Proactive reclaim invoked by userspace */
- 	unsigned int proactive:1;
- 
-+	/* Caller starts and waits for writeback: no flusher wakeup or stall */
-+	unsigned int no_wake_flushers:1;
-+
- 	/*
- 	 * Cgroup memory below memory.low is protected as long as we
- 	 * don't threaten to OOM. If any cgroup is reclaimed at
 _

@@ -1,38 +1,43 @@
 From: Andrew Morton <akpm@linux-foundation.org>
 Subject: mm/page-writeback: fix use-after-free in bdi_split_work_to_wbs()
-Date: Sat, 19 Dec 2026 22:50:00 -0800
+Date: Sun, 20 Dec 2026 12:00:00 -0800
 
 Patch series "mm/page-writeback: fix minor race bugs".
 
 Two old races in writeback's per-wb bookkeeping.  Both are hard to hit
-and neither has been reported.  The first lets bdi_split_work_to_wbs()
-follow a freed bdi_writeback when a disk is removed during a sync which
-has run out of GFP_ATOMIC memory.  The second lets
-__wb_update_bandwidth() compute a wrapped elapsed time and zero a wb's
-write bandwidth estimate.  The two are independent.
+and neither has been reported.
+
+The first lets bdi_split_work_to_wbs() follow a freed bdi_writeback when
+a disk is removed during a sync which has run out of GFP_ATOMIC memory.
+
+The second lets __wb_update_bandwidth() compute a wrapped elapsed time
+and zero a wb's write bandwidth estimate.
+
+The two are independent.
+
 
 This patch (of 2):
 
-With a GFP_ATOMIC allocation failure injected and a 3 second delay added
-after the fallback work, deleting a disk during syncfs(2) on it gives
-"BUG: KASAN: slab-use-after-free in bdi_split_work_to_wbs".  Nobody has
-reported it.
+If a disk is removed while syncfs(2) on it waits for writeback,
+bdi_split_work_to_wbs() can walk onto a bdi_writeback which has been
+freed.  It needs a failed kmalloc(GFP_ATOMIC) in the split and a removal
+during the wait.
 
-bdi_split_work_to_wbs() can use a bdi_writeback which has been freed if
-the disk is removed while it waits for its fallback work.  It only waits
-when kmalloc(GFP_ATOMIC) has failed.  A writeback_inodes_sb() caller such
-as syncfs(2) can hit it.  sync_inodes_sb() holds bdi->wb_switch_rwsem,
-which an orderly removal's own sync waits for, so a data integrity sync
-can only meet a removal which skips that sync.
+A writeback_inodes_sb() caller such as syncfs(2) can hit it.
+sync_inodes_sb() holds bdi->wb_switch_rwsem, which an orderly removal's
+own sync waits for, so a data integrity sync can only meet a removal
+which skips that sync.  Nobody has reported it.
 
 When the allocation fails bdi_split_work_to_wbs() queues an on-stack work
 item, takes a reference on the wb, drops rcu_read_lock(), waits, and then
-restarts the walk of bdi->wb_list from that wb.  Its comment says that the
-reference keeps the wb on the list.  That has not been true since
-5318ce7d4686 ("bdi: Shutdown writeback on all cgwbs in
-cgwb_bdi_destroy()"): cgwb_bdi_unregister() takes every wb off the list
-whether or not it is referenced.  With "next" being the wb which follows
-wb on the list:
+restarts the walk of bdi->wb_list from that wb.
+
+Its comment says that the reference keeps the wb on the list.  That has
+not been true since 5318ce7d4686 ("bdi: Shutdown writeback on all cgwbs
+in cgwb_bdi_destroy()"): cgwb_bdi_unregister() takes every wb off the
+list whether or not it is referenced.
+
+With "next" being the wb which follows wb on the list:
 
 bdi_split_work_to_wbs()         del_gendisk()
   wb_tryget(wb)
@@ -54,10 +59,17 @@ bdi_split_work_to_wbs()         del_gendisk()
 
 wb_shutdown() clears WB_registered before it unlinks the wb.  So end the
 walk if last_wb is no longer registered once rcu_read_lock() has been
-retaken.  If the bit is still set then last_wb was on the list at that
-time, and whatever its ->next points to cannot be freed before
-rcu_read_unlock().  The bdi is going away, so nothing is lost by not
-visiting the remaining wbs.
+retaken.
+
+If the bit is still set then last_wb was on the list at that time, and
+whatever its ->next points to cannot be freed before rcu_read_unlock().
+The bdi is going away, so nothing is lost by not visiting the remaining
+wbs.
+
+With a GFP_ATOMIC allocation failure injected and a 3 second delay added
+after the fallback work, deleting a disk during syncfs(2) on it gives
+"BUG: KASAN: slab-use-after-free in bdi_split_work_to_wbs".  With the
+patch it does not.
 
 Fixes: 5318ce7d4686 ("bdi: Shutdown writeback on all cgwbs in cgwb_bdi_destroy()")
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
@@ -68,17 +80,57 @@ Cc: Christian Brauner <brauner@kernel.org>
 Cc: "Matthew Wilcox (Oracle)" <willy@infradead.org>
 Cc: Kemeng Shi <shikemeng@huaweicloud.com>
 ---
-Tested on x86_64 with KASAN, lockdep and PREEMPT: with the injected
-failure and the delay, the KASAN report above without this patch and none
-with it.  With no bdi going away, failing every split allocation still
-queues work to every wb with dirty inodes.  No report without the delay
-on either kernel.  On next-20261218 the second hunk needs fuzz 1:
+Tested on x86_64, 64 CPUs, with KASAN, lockdep, PREEMPT and slab_debug,
+before and after the patch.
+
+Reproduction without the patch
+ - syncfs(2) of ext4 on a disk with 64 memcgs' wbs; the GFP_ATOMIC split
+   allocation of one wb fails (a one-shot test fault point, because
+   failslab filtered to the task hit the first wb with dirty inodes and
+   not the one under test); 3 seconds after its fallback work completes,
+   the disk is deleted
+ - KASAN slab-use-after-free in bdi_split_work_to_wbs(), freed by
+   rcu_core
+ - the trace showed wb_shutdown() of the next wb and its free 0.04
+   seconds later, inside the window
+
+With the patch
+ - the same run: syncfs() returns, 0 kernel reports
+ - failslab failing every GFP_ATOMIC split allocation of the syncfs task:
+   66 injected failures, work queued with sync_mode=WB_SYNC_NONE for 65
+   distinct cgroups, no early end, Dirty 70644kB -> 5424kB
+ - last_wb and the next wb removed by taking their memcg offline in the
+   window: the next wb freed, the walk continues (62 later queues)
+ - removal paused for 5 seconds inside the rcu section: the next wb is
+   freed only after the section ends
+ - last_wb the root wb: the walk ends early, as intended
+ - sync(2), which is WB_SYNC_ALL, with one wb's allocation failing: the
+   removal is blocked in sync_inodes_sb() on wb_switch_rwsem for the whole
+   5 second window, so it cannot reach the race
+
+Without the delays, on the plain kernels: 8 syncfs tasks with every split
+allocation failing and the disk deleted after 1 second gave 0 reports
+with and without the patch.
+
+Error paths found 5, reached 5: the added "goto out" (disk removal and
+the root wb), the GFP_ATOMIC failure with its fallback and restart, and
+the cleanup after the label.  The wb_tryget() failure in the loop was not
+targeted.
+
+Failslab on the GFP_ATOMIC work allocation in bdi_split_work_to_wbs()
+during sync(2) with three memcgs on one bdi, with KASAN and lockdep: 2
+faults, sync returned 0, the data was identical after drop_caches, and
+there were 0 reports.
+
+A cgroup v1 memcg has one wb per bdi and never allocates there.
+
+On next-20261218 the second hunk needs fuzz 1:
 wb_wait_for_completion() has a second argument there.
 
 No stable Cc added.  The commit named in Fixes has none and is in v4.12.
 
- fs/fs-writeback.c |    4 ++++
- 1 file changed, 4 insertions(+)
+ fs/fs-writeback.c |   12 ++++++++----
+ 1 file changed, 8 insertions(+), 4 deletions(-)
 
 --- a/fs/fs-writeback.c~mm-page-writeback-fix-use-after-free-in-bdi_split_work_to_wbs
 +++ a/fs/fs-writeback.c
@@ -92,6 +144,22 @@ No stable Cc added.  The commit named in Fixes has none and is in v4.12.
  	list_for_each_entry_continue_rcu(wb, &bdi->wb_list, bdi_node) {
  		DEFINE_WB_COMPLETION(fallback_work_done, bdi);
  		struct wb_writeback_work fallback_work;
+@@ -1144,11 +1147,11 @@ restart:
+ 		}
+ 
+ 		/*
+-		 * If wb_tryget fails, the wb has been shutdown, skip it.
++		 * Skip a wb on which we cannot acquire a reference.
+ 		 *
+-		 * Pin @wb so that it stays on @bdi->wb_list.  This allows
+-		 * continuing iteration from @wb after dropping and
+-		 * regrabbing rcu read lock.
++		 * The reference keeps @wb from being freed while RCU is
++		 * dropped.  It does not keep @wb on @bdi->wb_list, so
++		 * WB_registered is rechecked at restart.
+ 		 */
+ 		if (!wb_tryget(wb))
+ 			continue;
 @@ -1167,6 +1170,7 @@ restart:
  		wb_wait_for_completion(&fallback_work_done);
  		goto restart;

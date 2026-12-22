@@ -1,19 +1,22 @@
 From: Andrew Morton <akpm@linux-foundation.org>
 Subject: mm/backing-dev: fix use-after-free in cgwb_debug_stats_show()
-Date: Sat, 19 Dec 2026 22:50:00 -0800
+Date: Sun, 20 Dec 2026 12:00:00 -0800
 
-With a 3 second delay added after cgwb_calc_thresh(), deleting a disk
-or unmounting btrfs during a read of /sys/kernel/debug/bdi/<bdi>/wb_stats
-gives "BUG: KASAN: slab-use-after-free in cgwb_debug_stats_show".  Without
-the delay the window is small, and only root can read the file.  Nobody
-has reported it.
+Reading /sys/kernel/debug/bdi/<bdi>/wb_stats while the disk is deleted or
+a btrfs filesystem is unmounted can walk onto a bdi_writeback which has
+been freed, and take a reference on it.
+
+Only root can read the file and the window is small, so nobody has
+reported it.
 
 cgwb_debug_stats_show() takes a reference on each wb so that it can drop
 rcu_read_lock() around cgwb_calc_thresh() and then carry on along
 bdi->wb_list from that wb.  The reference keeps cgwb_release_workfn()
-away, but cgwb_bdi_unregister() takes every wb off the list whether or
-not it is referenced, and it runs before bdi_debug_unregister() removes
-the file.  With "next" being the wb which follows wb on the list:
+away.
+
+But cgwb_bdi_unregister() takes every wb off the list whether or not it
+is referenced, and it runs before bdi_debug_unregister() removes the
+file.  With "next" being the wb which follows wb on the list:
 
 cgwb_debug_stats_show()         bdi_unregister()
   wb_tryget(wb)
@@ -33,11 +36,20 @@ cgwb_debug_stats_show()         bdi_unregister()
   wb_tryget(next)
 
 wb_shutdown() clears WB_registered before it unlinks the wb.  So end the
-walk when the wb is no longer registered.  If the bit is still set after
-rcu_read_lock() then the wb was on the list at that time, and whatever
-its ->next points to cannot be freed before rcu_read_unlock().  Read the
-bit before wb_put(): if that put is the last one, the wb's own release
-can clear it and the listing would end early with the bdi still there.
+walk when the wb is no longer registered.
+
+If the bit is still set after rcu_read_lock() then the wb was on the list
+at that time, and whatever its ->next points to cannot be freed before
+rcu_read_unlock().
+
+Read the bit before wb_put().  If that put is the last one, the wb's own
+release can clear the bit, and the listing would end early with the bdi
+still there.
+
+With a test-only 3 second delay added after cgwb_calc_thresh(), deleting
+a disk or unmounting btrfs during a read of wb_stats gives "BUG: KASAN:
+slab-use-after-free in cgwb_debug_stats_show".  With the patch it does
+not.
 
 Fixes: 4b5bbc39d7a6 ("writeback: support retrieving per group debug writeback stats of bdi")
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
@@ -47,11 +59,59 @@ Cc: Tejun Heo <tj@kernel.org>
 Cc: "Matthew Wilcox (Oracle)" <willy@infradead.org>
 Cc: David Hildenbrand <david@kernel.org>
 ---
-Tested on x86_64 with KASAN, lockdep and PREEMPT, using a 3 second delay
-after cgwb_calc_thresh(): disk deletion and btrfs unmount each gave the
-KASAN report above without this patch and none with it.  With no bdi
-going away a read still lists every wb, including when a wb's memcg is
-removed during the read.  No report without the delay on either kernel.
+Tested on x86_64, 64 CPUs, with KASAN, lockdep, PREEMPT and slab_debug,
+before and after the patch.  A reader of wb_stats which sleeps for 3
+seconds after cgwb_calc_thresh() of one wb widens the window.
+
+Reproduction without the patch
+ - disk removal: 64 memcgs with cgwbs on one ext4 disk, the disk deleted
+   through sysfs during the sleep: KASAN slab-use-after-free in
+   cgwb_debug_stats_show(), freed by cgwb_free_rcu() from rcu_core
+ - the trace showed wb_shutdown() of the pinned wb and of the next wb
+   0.07 seconds into the window and cgwb_free_rcu() of the next wb 0.03
+   seconds later, all inside the 3.06 second window
+ - btrfs unmount: the same report
+
+With the patch
+ - both routes: the listing ends at the pinned wb (3 and 2 entries), the
+   next wb is freed in the window and not touched, the removal returns,
+   0 kernel reports
+ - no bdi going away: wb_stats lists 66 of 66 wbs, each with a distinct
+   inode number, and 0 early ends
+ - the pinned wb and the next wb removed by taking their memcg offline
+   with the bdi alive: the walk continues (65 entries, WB_registered set)
+ - removal paused for 5 seconds inside rcu_read_lock(): the next wb is
+   freed only after the section ends
+ - 64 looping readers on each of four disks, deleted one after another:
+   4 of 4 removals returned, all readers exited, 0 reports
+
+The bit read before wb_put() came from a first version which tested it
+after the put: with 300ms staged between the two, taking a memcg offline
+cut the listing to 10 of 64 entries.  That is memory safe (the free goes
+through call_rcu()) and needs a preemptible-RCU kernel.
+
+Without the delay, on the plain kernels (4 disks, 64 readers each, all
+deleted): 0 reports with and without the patch.  A natural miss is not
+evidence that the race is closed.
+
+Error paths: the added "break", the wb_put() before the test and the
+wb_put() after it were all reached.  wb_tryget() failing was not
+targeted.
+
+With CONFIG_CGROUP_WRITEBACK=y, KASAN and lockdep, and a 20 ms test delay
+in the wb_stats reader while eight loop devices were added and removed
+every 50 ms for 35 seconds: the walk ended early once because the wb had
+been unregistered, which is a thin window, and there were 0 reports.
+
+On a cgroup v1 kernel with KASAN and lockdep, 2332 reads of wb_stats in
+30 seconds while loop devices were added and removed: 0 reports.
+
+Performance, all three race fixes together, 2 runs each, without / with
+ - 64 writers in one 2G memcg: 1.47M, 1.39M / 1.49M, 1.42M IOPS
+ - wb_stats read of 65 wbs: 91/93 and 91/93 / 90/92 and 89/91
+   microseconds (median/mean)
+
+The patch adds one test_bit() per list step, and no difference was seen.
 
 No stable Cc added.  The commit named in Fixes has none and is in v6.10.
 
