@@ -1,0 +1,55 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: mm/memcontrol: fix memcg freeing stalls behind slow foreign writeback
+Date: Mon, 21 Dec 2026 22:37:17 -0800
+
+mem_cgroup_css_free() waits for the memcg's in-flight foreign flushes, so
+freeing a memcg can take as long as writing another memcg's dirty data to a
+slow or throttled device.  Jia Zhu saw 45 second waits and hung task
+warnings with a disk throttled to 2 MiB/s.
+
+The waiter is a work item on cgroup_free_wq, which is per-cpu with
+max_active 1, so other cgroup frees queued on that CPU wait behind it.
+
+The wait is there because the wb_completion which the flush reports to is
+embedded in struct mem_cgroup.  Have each foreign flush work hold a
+reference on that memcg's css instead, and remove the wait.  The memcg
+cannot then be freed until the works have finished.
+
+A dying memcg stays allocated until its flushes complete, of which there
+are at most MEMCG_CGWB_FRN_CNT.
+
+Julian Sun proposed removing this wait in 2025 by allocating the
+completions separately [1].  That was not merged, and commit 1888635532fb
+("writeback: Wake up waiting tasks when finishing the writeback of a
+chunk.") instead woke the waiter to quieten the hung task detector.  That
+does not help while the work is still queued, and the waiter goes on
+occupying cgroup_free_wq.
+
+Link: https://lore.kernel.org/20250917212959.355656-1-sunjunchao@bytedance.com [1]
+Fixes: 97b27821b485 ("writeback, memcg: Implement foreign dirty flushing")
+Reported-by: Jia Zhu <zhujia.zj@bytedance.com>
+Closes: https://lore.kernel.org/20261221144045.20429-1-zhujia.zj@bytedance.com
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Michal Hocko <mhocko@kernel.org>
+Cc: Roman Gushchin <roman.gushchin@linux.dev>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Muchun Song <muchun.song@linux.dev>
+Cc: Tejun Heo <tj@kernel.org>
+Cc: Jan Kara <jack@suse.cz>
+Cc: Christian Brauner <brauner@kernel.org>
+Cc: Julian Sun <sunjunchao@bytedance.com>
+---
+Not compiled, not run.  Applies to mm-new 14b95caa9960.  On next-20261221
+the mem_cgroup_css_free() hunk is rejected, because
+wb_wait_for_completion() takes a second argument there.  The change is the
+same: delete the loop and "i".
+
+memcg_cgwb_frn_waitq is now never woken, as nothing waits on frn->done.
+Left in place to keep the change small.
+
+The cgroup_free_wq paragraph is from reading the code.
+
+syncfs() callers queued behind a long work, Jia's other case, are not
+changed by this.
+
+No stable Cc: 97b27821b485 has none.

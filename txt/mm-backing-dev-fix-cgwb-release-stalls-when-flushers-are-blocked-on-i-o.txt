@@ -1,0 +1,57 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: mm/backing-dev: fix cgwb release stalls when flushers are blocked on I/O
+Date: Mon, 21 Dec 2026 22:28:04 -0800
+
+When a cgroup which wrote to a block device is removed, the release of
+its bdi_writeback can stall for as long as that device takes to complete
+other cgroups' I/O, although the removed cgroup has nothing left to write.
+Julian Sun reports this from production hosts which run many cgroups:
+cgwb_release_workfn() workers sit in D state and memcg and blkcg teardown
+is delayed across the host.
+
+It reproduces every time [1]: lower the "writeback" workqueue's max_active
+to 16, have more cgroups than that dirty a stopped device-mapper device,
+then remove 8 other cgroups.  None of the 8 bdi_writebacks is released
+until the device is restarted.
+
+cgwb_release_workfn() calls wb_shutdown(), which queues wb->dwork on
+bdi_wq and waits for that last wb_workfn() run so that wb->work_list gets
+drained.  The run needs one of bdi_wq's max_active slots.  When every slot
+holds another wb's wb_workfn() which is asleep in blk_mq_get_tag(), the
+run cannot start until I/O completes.  cgwb_release_workfn() waits for it
+with bdi->cgwb_release_mutex held, so all later releases for that bdi wait
+as well.
+
+A released wb has no inodes and normally has no work on its work_list, so
+the run which it waits for would do nothing.
+
+Only ask for the run if the wb has queued work or dirty inodes.  Otherwise
+cancel wb->dwork: that needs no slot, and it still waits for a wb_workfn()
+which is already running.  wb_queue_work(), wb_wakeup() and
+wb_wakeup_delayed() test WB_registered under wb->work_lock, so nothing can
+be queued after wb_shutdown() has looked.
+
+wb->bw_dwork is queued on bdi_wq too, and flushing it can wait for a slot
+in the same way.  Cancel it instead: nobody needs a new bandwidth estimate
+for a wb which is going away.
+
+A wb which is released with work still on its work_list waits as before.
+
+Link: https://lore.kernel.org/20261221130534.5d259c40dee0122287bbc72f@linux-foundation.org [1]
+Reported-by: Julian Sun <sunjunchao@bytedance.com>
+Closes: https://lore.kernel.org/20261220114842.3175722-1-sunjunchao@bytedance.com
+Cc: Jan Kara <jack@suse.cz>
+Cc: Tejun Heo <tj@kernel.org>
+Cc: Jia Zhu <zhujia.zj@bytedance.com>
+Cc: "Matthew Wilcox (Oracle)" <willy@infradead.org>
+Cc: David Hildenbrand <david@kernel.org>
+---
+Not compiled, not run.  Applies to mm-new 14b95caa9960 and to
+next-20261221.
+
+No Fixes: tag.  The forced run is older than v5.15, which Julian runs and
+which has the same two flush_delayed_work() calls.  I did not trace it
+further back.
+
+This does nothing for Jia Zhu's stall in mem_cgroup_css_free(), which
+waits on a wb's work_list and not for a bdi_wq slot.
