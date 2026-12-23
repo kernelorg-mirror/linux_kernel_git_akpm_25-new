@@ -1,23 +1,29 @@
 From: Andrew Morton <akpm@linux-foundation.org>
 Subject: mm/memcontrol: don't give up early when memory.high is lowered below dirty memory
-Date: Mon, 21 Dec 2026 14:23:41 -0800
+Date: Tue, 22 Dec 2026 18:11:17 -0800
 
-memory_high_write() gives up after 17 reclaim calls which free nothing.
-With mostly dirty page cache these pass long before writeback completes,
-and the write returns with the usage still above the new memory.high, so
-the memcg's tasks are throttled in their charge path instead.
+memory_high_write() gives up on the 17th failed reclaim attempt.  With
+mostly dirty page cache these attempts can finish long before writeback
+completes.  The write returns above the new limit, leaving the memcg's
+tasks to do the remaining reclaim and throttling.
 
 Michal Hocko asked about this when the retries were added [1]: "if this
 is really about dirty memory then we should probably be more pro-active in
 flushing it".
 
-Wake the flushers and wait for writeback as memory_max_write() does: a
-reclaim call which frees nothing uses up a retry at most once a second,
-or at once when dirty and writeback cannot cover the excess.  Restore the
-retries when the usage reaches a new low.  The write can take longer.
+Use the same test as memory_max_write().  If dirty and writeback pages
+can cover the excess, wake the flushers as needed and count at most one
+failure per second.  Otherwise count the failure immediately.
 
-The 16 or so seconds are an allowance without progress, not a bound on the
-write.  It also ends on a signal, a dying memcg or a new limit.
+Restore the retries only after a net drop of at least 2 MiB in sampled
+usage.  Restoring them for every new low let even a trickle of
+writeback keep the writer waiting for hours.
+
+With no progress, 17 failures spaced a second apart take about 16
+seconds.  This is not a bound on the write.  A signal, a dying memcg
+or a superseding limit change also ends the wait.  Unlike memory.max,
+the writer gives up without invoking the OOM killer.  O_NONBLOCK
+writes are unchanged.
 
 Link: https://lore.kernel.org/20191023065949.GD754@dhcp22.suse.cz [1]
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
@@ -25,8 +31,11 @@ Cc: Johannes Weiner <hannes@cmpxchg.org>
 Cc: Michal Hocko <mhocko@kernel.org>
 Cc: Shakeel Butt <shakeel.butt@linux.dev>
 Cc: Roman Gushchin <roman.gushchin@linux.dev>
+Cc: Muchun Song <muchun.song@linux.dev>
+Cc: Tejun Heo <tj@kernel.org>
 ---
-Tested on x86_64, 64 CPUs, with and without all of this writeback work.
+Earlier tests before the 2 MiB reset rule, on x86_64, 64 CPUs, with
+and without the other writeback changes.
 
 memory.high lowered to 1G with 1.5G of page cache, dirty pages not yet
 under writeback, 3 runs: without, the write returns in 0.2-0.3 s with the
@@ -40,12 +49,20 @@ KASAN and lockdep: signals, rmdir, a superseding write, io_uring and
 continuous redirtying, with no kernel report.  With 8 writers redirtying
 the write returned after 15.5 s with the usage at memory.high.
 
+Separate test of the reset rule on x86_64, with 4K pages written one
+at a time.  The kernel tested with the 2 MiB rule also had a charge-path
+change not included here.  Times are for the memory.high write.
+
+ rate       reset on every new low      reset after a 2 MiB drop
+ 8KB/s      still waiting at 240 s      returned in 17 s
+ 256KB/s    returned in 63 s            returned in 62 s
+
  mm/memcontrol.c |   10 +++++++++-
  1 file changed, 9 insertions(+), 1 deletion(-)
 
 --- a/mm/memcontrol.c~mm-memcontrol-dont-give-up-early-when-memoryhigh-is-lowered-below-dirty-memory
 +++ a/mm/memcontrol.c
-@@ -5120,6 +5120,7 @@ static ssize_t memory_high_write(struct
+@@ -5126,6 +5126,7 @@ static ssize_t memory_high_write(struct
  {
  	struct mem_cgroup *memcg = mem_cgroup_from_css(of_css(of));
  	unsigned int nr_retries = MAX_RECLAIM_RETRIES;
@@ -53,11 +70,11 @@ the write returned after 15.5 s with the usage at memory.high.
  	bool drained = false;
  	unsigned long high;
  	int err;
-@@ -5157,10 +5158,17 @@ static ssize_t memory_high_write(struct
+@@ -5163,10 +5164,17 @@ static ssize_t memory_high_write(struct
  			continue;
  		}
  
-+		if (nr_pages < lowest) {
++		if (nr_pages + MEMCG_LIMIT_MIN_PROGRESS <= lowest) {
 +			lowest = nr_pages;
 +			nr_retries = MAX_RECLAIM_RETRIES;
 +		}

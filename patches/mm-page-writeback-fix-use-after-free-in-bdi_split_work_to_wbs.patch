@@ -2,40 +2,20 @@ From: Andrew Morton <akpm@linux-foundation.org>
 Subject: mm/page-writeback: fix use-after-free in bdi_split_work_to_wbs()
 Date: Sun, 20 Dec 2026 12:00:00 -0800
 
-Patch series "mm/page-writeback: fix minor race bugs".
+If a GFP_ATOMIC allocation fails, bdi_split_work_to_wbs() drops RCU
+while waiting for an on-stack work item.  Device removal can unlink the
+wb while RCU is dropped.  The reference keeps the wb alive but does not
+keep the next wb on the list alive.
 
-Two old races in writeback's per-wb bookkeeping.  Both are hard to hit
-and neither has been reported.
+The WB_SYNC_NONE pass of syncfs(2) can hit this through
+writeback_inodes_sb().  The WB_SYNC_ALL pass in sync_inodes_sb() holds
+bdi->wb_switch_rwsem.  An orderly removal which does its own sync waits
+for that lock.
 
-The first lets bdi_split_work_to_wbs() follow a freed bdi_writeback when
-a disk is removed during a sync which has run out of GFP_ATOMIC memory.
-
-The second lets __wb_update_bandwidth() compute a wrapped elapsed time
-and zero a wb's write bandwidth estimate.
-
-The two are independent.
-
-
-This patch (of 2):
-
-If a disk is removed while syncfs(2) on it waits for writeback,
-bdi_split_work_to_wbs() can walk onto a bdi_writeback which has been
-freed.  It needs a failed kmalloc(GFP_ATOMIC) in the split and a removal
-during the wait.
-
-A writeback_inodes_sb() caller such as syncfs(2) can hit it.
-sync_inodes_sb() holds bdi->wb_switch_rwsem, which an orderly removal's
-own sync waits for, so a data integrity sync can only meet a removal
-which skips that sync.  Nobody has reported it.
-
-When the allocation fails bdi_split_work_to_wbs() queues an on-stack work
-item, takes a reference on the wb, drops rcu_read_lock(), waits, and then
-restarts the walk of bdi->wb_list from that wb.
-
-Its comment says that the reference keeps the wb on the list.  That has
-not been true since 5318ce7d4686 ("bdi: Shutdown writeback on all cgwbs
-in cgwb_bdi_destroy()"): cgwb_bdi_unregister() takes every wb off the
-list whether or not it is referenced.
+The comment says that the reference keeps the wb on the list.  That
+has not been true since commit 5318ce7d4686 ("bdi: Shutdown writeback
+on all cgwbs in cgwb_bdi_destroy()").  cgwb_bdi_unregister() removes
+even a referenced wb.
 
 With "next" being the wb which follows wb on the list:
 
@@ -79,6 +59,7 @@ Cc: Al Viro <viro@zeniv.linux.org.uk>
 Cc: Christian Brauner <brauner@kernel.org>
 Cc: "Matthew Wilcox (Oracle)" <willy@infradead.org>
 Cc: Kemeng Shi <shikemeng@huaweicloud.com>
+Cc: <stable@vger.kernel.org>
 ---
 Tested on x86_64, 64 CPUs, with KASAN, lockdep, PREEMPT and slab_debug,
 before and after the patch.
@@ -87,8 +68,8 @@ Reproduction without the patch
  - syncfs(2) of ext4 on a disk with 64 memcgs' wbs; the GFP_ATOMIC split
    allocation of one wb fails (a one-shot test fault point, because
    failslab filtered to the task hit the first wb with dirty inodes and
-   not the one under test); 3 seconds after its fallback work completes,
-   the disk is deleted
+   not the one under test); the test adds a 3 second delay after
+   the fallback work completes and deletes the disk while RCU is dropped
  - KASAN slab-use-after-free in bdi_split_work_to_wbs(), freed by
    rcu_core
  - the trace showed wb_shutdown() of the next wb and its free 0.04
@@ -122,16 +103,16 @@ during sync(2) with three memcgs on one bdi, with KASAN and lockdep: 2
 faults, sync returned 0, the data was identical after drop_caches, and
 there were 0 reports.
 
-A cgroup v1 memcg has one wb per bdi and never allocates there.
+With the memory controller on cgroup v1 there is only the root wb,
+so there is no following cgwb to free.  CONFIG_CGROUP_WRITEBACK=n
+compiles out the allocating split loop.
 
 Repeated on a newer tree: the same KASAN report without the patch, none
 with it.  With memcgs removed during the fallback wait, or with sync(2)
 and three failed allocations, the file contents were intact afterwards.
 
-On next-20261218 the second hunk needs fuzz 1:
-wb_wait_for_completion() has a second argument there.
-
-No stable Cc added.  The commit named in Fixes has none and is in v4.12.
+On next-20261218 the context around wb_wait_for_completion() differs:
+it takes a second argument there.
 
  fs/fs-writeback.c |   12 ++++++++----
  1 file changed, 8 insertions(+), 4 deletions(-)
@@ -142,7 +123,7 @@ No stable Cc added.  The commit named in Fixes has none and is in v4.12.
  	might_sleep();
  restart:
  	rcu_read_lock();
-+	/* cgwb_bdi_unregister() unlinked last_wb, so its ->next is stale */
++	/* An unlinked last_wb may have a stale next pointer. */
 +	if (last_wb && !test_bit(WB_registered, &last_wb->state))
 +		goto out;
  	list_for_each_entry_continue_rcu(wb, &bdi->wb_list, bdi_node) {

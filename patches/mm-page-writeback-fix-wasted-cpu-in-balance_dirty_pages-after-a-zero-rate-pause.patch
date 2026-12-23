@@ -2,49 +2,39 @@ From: Andrew Morton <akpm@linux-foundation.org>
 Subject: mm/page-writeback: fix wasted CPU in balance_dirty_pages() after a zero-rate pause
 Date: Sun, 20 Dec 2026 12:00:00 -0800
 
-A writer which was put to sleep with no allowance to dirty anything
-then calls balance_dirty_pages() on every write(), instead of once per
-batch of pages.  256 4k writers on a 20 MB/s disk spent 21% of their
-task time in those calls.
+After a zero-rate pause a writer can keep calling balance_dirty_pages()
+on every buffered-write chunk, including rewrites of already dirty
+pages.  On a 20 MB/s disk, 256 writers doing 4k writes spent 21% of
+their task time in calls made with current->nr_dirtied_pause == 0.
 
-64 fio jobs doing 4k random buffered writes into one 2G memcg on a
-20 MB/s disk made 17455 balance_dirty_pages() calls in 30 s with
-current->nr_dirtied_pause == 0, and 13805 of them left it at 0.  They
-cost 0.14 s of CPU, 6.9% of the writers' task time.
+wb_min_pause() can return a batch of zero pages when task_ratelimit is
+zero.  After sleeping, balance_dirty_pages() stores that batch and goes
+round the loop.  When the rate recovers but the calculated pause is too
+short to sleep, the writer can leave the loop with the old zero batch.
+balance_dirty_pages_ratelimited_flags() then calls balance_dirty_pages()
+again even if the writer has dirtied no more pages.
 
-After a pause with task_ratelimit == 0, wb_min_pause() has returned 0
-pages and that is stored.  The loop goes round, and once the rate is
-above zero again the "pause < min_pause" exit leaves without storing a
-new value.
+On that exit, if the old batch was zero, store the batch calculated for
+the current rate.  This leaves the dirty_paused_when accounting in place.
+The new batch can itself round to zero.
 
-balance_dirty_pages_ratelimited_flags() then sees ratelimit 0 and calls
-balance_dirty_pages() for every chunk written, rewrites of dirty pages
-included, until the next real pause or freerun exit.
+With 64 random writers in a 2G memcg on the 20 MB/s disk, 17455 calls
+in 30 seconds started with a zero batch.  Of these, 13805 left it at
+zero.  With the patch the latter count fell to 7 and the CPU share fell
+from 6.9% to 0.1%.  Throughput, device rate and dirty overshoot were
+unchanged in that test.
 
-With 256 writers on a 20 MB/s disk one test saw the worst write latency
-go from 2-3.5 to 6 seconds.  A later comparison, with other writeback
-fixes applied on both sides, saw no difference.
-
-The calls are reduced, not eliminated: wb_min_pause() can round to 0.
-
-On that exit, store what wb_min_pause() computed for the current rate if
-the task arrived with 0.
-
-The task dirties no more between checks than after any other pause and
-still owes its time via dirty_paused_when, so the throttle is as strict
-as before.
-
-On the 20 MB/s disk the calls which left with nr_dirtied_pause == 0 fell
-from 13805 to 7, and the CPU share from 6.9% to 0.1%.  Throughput,
-device rate and dirty overshoot were unchanged.
+With 256 writers the worst write latency rose from 2.2-3.5 to 6.1-6.6
+seconds in the initial comparison.  Later runs with other writeback
+fixes on both sides did not reproduce a consistent increase.
 
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
 Cc: "Matthew Wilcox (Oracle)" <willy@infradead.org>
 Cc: Jan Kara <jack@suse.cz>
 ---
 Tested with 64 CPUs, buffered writes to XFS on a 20 MB/s disk, a 200 MB/s
-disk and a RAM disk, with the dirty-throttling patches above this one
-applied.  Performance config, CONFIG_CPA_DEBUG off, one run per row.
+disk and a RAM disk, with both dirty-throttling fixes applied.
+Performance config, CONFIG_CPA_DEBUG off, one run per row.
 
 CPU spent in calls made with nr_dirtied_pause == 0, as a share of the
 writers' task time
@@ -82,11 +72,10 @@ the 20 MB/s disk for 15 seconds, calls which left with nr_dirtied_pause
  - 15997 of 19880 without; 2144 of 6597, 3359 of 7264 and 0 of 5957 in
    three runs with the series
  - per second, in the first job: 1066 without, 143, 224 and 0 with
- - IOPS, p99 write latency and dd of 4G unchanged (p99 208.7 ms in
-   every run, dd 210 MB/s)
+ - IOPS and p99 write latency unchanged (p99 208.7 ms in every run)
 
-The count is not zero in every run, but it falls by a factor of 5 or
-more.
+The smallest reduction in the count was from 15997 to 3359, about
+4.8-fold.
 
 Repeated on a newer tree, with all of this writeback work on both sides
 except for this patch on one of them, 20 MB/s disk, 30 seconds
@@ -111,8 +100,8 @@ No existing fix was found in the queue, mm-new or lore.
  						  min(pause, 0L),
  						  start_time);
 +			/*
-+			 * After a zero-rate pause this is 0, which would send
-+			 * every write back here.  Use the value for the
++			 * A zero batch after a zero-rate pause would send
++			 * every chunk back here.  Use the value for the
 +			 * current rate.
 +			 */
 +			if (!current->nr_dirtied_pause)

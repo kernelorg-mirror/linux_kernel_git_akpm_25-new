@@ -1,85 +1,93 @@
 From: Andrew Morton <akpm@linux-foundation.org>
-Subject: mm/memcontrol: don't OOM-kill when memory.max is lowered below dirty memory
-Date: Mon, 21 Dec 2026 14:23:41 -0800
+Subject: mm/memcontrol: wait for writeback before invoking OOM on a memory.max write
+Date: Tue, 22 Dec 2026 18:11:17 -0800
 
 Patch series "mm/memcg: wait for writeback when shrinking memory.max and
 memory.high".
 
-When the user lowers a memcg's memory.max with !O_NONBLOCK,
-memory_max_write() can burn through its 16 retries in 30ms then start
-killing processes in the container.  It shouldn't - it should start
-writeback when needed and wait for writeback/reclaim to bring the memcg
-below the new memory.max.
+A blocking write to memory.max can use up all 16 reclaim attempts in
+30ms and start killing tasks even though writeback could make enough
+memory reclaimable.  A write to memory.high can similarly give up and
+return while the usage is still above the new limit.
 
-memory_high_write() has the same retry rule and gives up early.
+Give writeback time to make progress in both cases.  To avoid extending
+the wait for each page reclaimed, require a net drop of at least 2 MiB
+in usage before restoring the retries.  Neither patch changes O_NONBLOCK
+writes or charging.
 
-Patches 1 and 2 make these two writers wait.  Patch 3 stops writeback
-which only trickles from holding them for hours.
+Not fixed here: a task allocating in the memcg can still invoke the OOM
+killer while the memory.max writer waits for writeback.  The allocating
+task need not be the victim.  try_charge_memcg() has its own reclaim
+and retry loop, which can run out of retries before writeback completes.
 
-Not fixed by this series: a busy memcg.  Lowering memory.max while its
-tasks go on allocating can still get one of them OOM-killed by its own
-charge, although writeback would have made the room.
+In tests of the two limit writers before adding the 2 MiB rule, the
+charge path invoked the OOM killer after lowering memory.max:
 
-try_charge_memcg() has the same rule, 16 reclaim calls which free nothing,
-and it does not wait for writeback.  The writer now waits, so the kill
-comes from the charge path instead.
+ - in 2 of 3 runs with 8 writers redirtying their files, a task holding
+   anonymous memory and a 300M cut
+ - in 3 of 3 runs with 8 appending writers
+ - in 2 of 2 runs with allocations continuing and 600M dirty on a
+   20MB/s disk
 
-With this series' first two patches applied, a task was OOM-killed
- - with 8 writers redirtying their files beside a task holding anonymous
-   memory, memory.max cut by 300M: in 2 of 3 runs
- - with 8 appending writers: in 3 of 3 runs
- - while still allocating, with 600M dirty on a 20MB/s disk: in 2 of 2
-
-Making the charge wait as the writer does cured these kills, but testing
-found three problems with that change.  It gave up while writeback was
-progressing, and a SIGKILLed waiter took up to 2 seconds to die.
-
-And the loop driver's worker, charging with GFP_NOIO, waited 16 seconds
-at a time for writeback which only it could complete, which blocked
+Making the charging task wait avoided these kills, but the wait could
+expire while writeback was progressing and a SIGKILLed waiter took up
+to 2 seconds to die.  A loop worker charging with GFP_NOIO waited 16
+seconds at a time for writeback which only it could complete, delaying
 fsfreeze for 55 seconds.
 
-Each was patched, but the change puts long sleeps on the hot charge path
-and is not included here.
+We tried fixes for those cases, but a task on the charge slow path can
+hold locks needed by other cgroups.  A long wait there can stall
+unrelated tasks.  That change is not included.
 
 
-This patch (of 3):
+This patch (of 2):
 
-Lowering memory.max below a memcg's dirty page cache can OOM-kill its
-tasks while writeback would bring the usage down.
+When memory.max is lowered below current usage, memory_max_write() can
+invoke the OOM killer after 16 unsuccessful reclaim attempts.  With
+cgroup writeback enabled on cgroup v2, reclaim can return without
+waiting for dirty pages to be written.  The writer can use up its
+retries in milliseconds.
 
-This fixes only kills by the memory.max writer.  A task of a busy memcg
-can still be OOM-killed by its own charge.
+If reclaim freed nothing and dirty and writeback pages could cover the
+excess, count the first failure immediately and at most one a second
+thereafter.  Wake the flushers if too few pages are under writeback.
+Between these attempts sleep for about 100ms and retry reclaim.  Don't
+sleep after counting a failure: the next step may be OOM handling
+rather than another reclaim attempt.
 
-memory_max_write() OOM-kills after 16 reclaim calls which free nothing,
-and cgroup2 reclaim does not wait for writeback, so these pass in
-milliseconds.  While the memcg's dirty and writeback pages could cover the
-excess, sleep between the calls and count at most one failure a second.
+Refresh the counts before deciding that writeback cannot make enough
+room.  In that case spend a retry immediately.  Use a killable timeout
+rather than reclaim_throttle(), which can return without sleeping for
+io_uring workers and other PF_USER_WORKER tasks.
 
-The writer does not sleep after it has counted a failure, so every sleep is
-followed by another reclaim call.  Writeback which completed during the
-last sleep is then reclaimed instead of a task being killed.
+While retries remain, restore them when sampled usage has fallen by at
+least 2 MiB since the last reset.  Restoring them for each new low let
+one page of progress at a time keep the writer waiting for hours.
 
-reclaim_throttle() is not used for the sleep: it returns at once for
-io_uring workers and other PF_USER_WORKER tasks, which would then spin.
+The first and last of 16 counted failures are about 15 seconds apart
+if dirty and writeback pages continue to cover the excess.  This can
+delay a necessary kill on a stalled device.  It is not a deadline:
+successful reclaim calls do not spend retries and another 2 MiB drop
+can restore them.  Conversely, a device which completes large batches
+at long intervals can look stalled between completions.
 
-Wake the flushers once a second while too little is under writeback, and
-restore the retries when the usage reaches a new low, so that writeback
-which is making progress is not cut off.  Once the retries have run out
-they are not restored, and OOM kills go on as before.
-
-The price is a later kill when writeback makes no progress: about 16
-seconds or more instead of at once.  A device which only trickles can
-keep the write waiting, which patch 3 of this series bounds.
+This changes only the blocking limit writer.  A concurrent charge can
+still invoke the OOM killer.
 
 Fixes: b6e6edcfa405 ("mm: memcontrol: reclaim and OOM kill when shrinking memory.max below usage")
 Cc: Johannes Weiner <hannes@cmpxchg.org>
 Cc: Michal Hocko <mhocko@kernel.org>
 Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Muchun Song <muchun.song@linux.dev>
+Cc: Roman Gushchin <roman.gushchin@linux.dev>
+Cc: Tejun Heo <tj@kernel.org>
 Cc: <stable@vger.kernel.org>
 ---
-Tested on x86_64, 64 CPUs, with and without all of this writeback work.
-Function tests in 8-CPU KVM guests, 3 runs each unless noted.  "Kills"
-are OOM kills invoked by the memory.max writer.
+Earlier tests of the limit writer, before the 2 MiB reset rule, on
+x86_64 with and without the other writeback changes.  Function tests
+used 8-CPU KVM guests, 3 runs each unless noted.  Only OOM kills
+invoked by the limit writer are shown.  The counts were not broken
+down by run.
 
                                              without        with
  8 stopped writers, 1.2G dirty, cut 600M      10 kills      0, 3.1 s
@@ -116,3 +124,27 @@ a few microseconds each.
 
 With CONFIG_CGROUP_WRITEBACK=n or cgroup v1, reclaim itself waits for
 writeback.  A cgroup v1 limit write under dirty memory: no kill, 1.4 s.
+
+Separate test of the retry reset rule on x86_64.  The comparison is
+between restoring retries at every new low and requiring a 2 MiB drop.
+It is not a comparison against an unmodified kernel.
+
+Dirty pages were spread so that writeback went out one
+4K page at a time, on a disk throttled to the given rate.  "Kills" are OOM
+kills by the limit writer.
+
+ rate      write        reset at each low    reset after a 2 MiB drop
+ 8KB/s     memory.max   blocked at 240 s     returned 16 s, 1 kill
+ 64KB/s    memory.max   blocked at 240 s     returned 16 s, 1 kill
+ 256KB/s   memory.max   63 s, 0 kills        62 s, 0 kills
+ 1MB/s     memory.max   16 s, 0 kills        15 s, 0 kills
+
+SIGKILL of a waiting writer: gone in 30ms.
+
+The kernel tested with the 2 MiB rule also carried a charge-path change
+which has since been dropped.  The waits measured here are the limit
+writers' own.
+
+2 MiB in 16 seconds is 128 KiB/s, not a device bandwidth cutoff.
+Reclaimed pages can be charged again and completions can arrive in
+batches.  With ext4 unwritten extents we saw batches of 8 MiB.
