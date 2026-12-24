@@ -2,10 +2,17 @@ From: Andrew Morton <akpm@linux-foundation.org>
 Subject: mm/page-writeback: fix use-after-free in bdi_split_work_to_wbs()
 Date: Sun, 20 Dec 2026 12:00:00 -0800
 
-If a GFP_ATOMIC allocation fails, bdi_split_work_to_wbs() drops RCU
-while waiting for an on-stack work item.  Device removal can unlink the
-wb while RCU is dropped.  The reference keeps the wb alive but does not
-keep the next wb on the list alive.
+syncfs(2) of a filesystem whose disk is being removed can take a
+GFP_ATOMIC allocation failure in writeback splitting and then
+dereference a freed bdi_writeback.  A forced failure and disk deletion
+produced a KASAN slab-use-after-free report: an application asking the
+kernel to sync its files can encounter a memory-safety fault during
+teardown.
+
+bdi_split_work_to_wbs() drops RCU while waiting for an on-stack work
+item.  Device removal can unlink the referenced wb while RCU is
+dropped.  The reference keeps that wb alive but does not keep the next
+wb on the list alive.
 
 The WB_SYNC_NONE pass of syncfs(2) can hit this through
 writeback_inodes_sb().  The WB_SYNC_ALL pass in sync_inodes_sb() holds
@@ -48,8 +55,9 @@ wbs.
 
 With a GFP_ATOMIC allocation failure injected and a 3 second delay added
 after the fallback work, deleting a disk during syncfs(2) on it gives
-"BUG: KASAN: slab-use-after-free in bdi_split_work_to_wbs".  With the
-patch it does not.
+"BUG: KASAN: slab-use-after-free in bdi_split_work_to_wbs".
+With "mm/page-writeback: fix use-after-free in
+bdi_split_work_to_wbs()" it does not.
 
 Fixes: 5318ce7d4686 ("bdi: Shutdown writeback on all cgwbs in cgwb_bdi_destroy()")
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
@@ -61,10 +69,13 @@ Cc: "Matthew Wilcox (Oracle)" <willy@infradead.org>
 Cc: Kemeng Shi <shikemeng@huaweicloud.com>
 Cc: <stable@vger.kernel.org>
 ---
-Tested on x86_64, 64 CPUs, with KASAN, lockdep, PREEMPT and slab_debug,
-before and after the patch.
+Comparison below: without and with "mm/page-writeback: fix use-after-free
+  in bdi_split_work_to_wbs()".
 
-Reproduction without the patch
+Tested on x86_64, 64 CPUs, with KASAN, lockdep, PREEMPT and slab_debug,
+before and after the change.
+
+Reproduction without the change
  - syncfs(2) of ext4 on a disk with 64 memcgs' wbs; the GFP_ATOMIC split
    allocation of one wb fails (a one-shot test fault point, because
    failslab filtered to the task hit the first wb with dirty inodes and
@@ -75,7 +86,7 @@ Reproduction without the patch
  - the trace showed wb_shutdown() of the next wb and its free 0.04
    seconds later, inside the window
 
-With the patch
+With the change
  - the same run: syncfs() returns, 0 kernel reports
  - failslab failing every GFP_ATOMIC split allocation of the syncfs task:
    66 injected failures, work queued with sync_mode=WB_SYNC_NONE for 65
@@ -91,7 +102,7 @@ With the patch
 
 Without the delays, on the plain kernels: 8 syncfs tasks with every split
 allocation failing and the disk deleted after 1 second gave 0 reports
-with and without the patch.
+with and without the change.
 
 Error paths found 5, reached 5: the added "goto out" (disk removal and
 the root wb), the GFP_ATOMIC failure with its fallback and restart, and
@@ -107,7 +118,7 @@ With the memory controller on cgroup v1 there is only the root wb,
 so there is no following cgwb to free.  CONFIG_CGROUP_WRITEBACK=n
 compiles out the allocating split loop.
 
-Repeated on a newer tree: the same KASAN report without the patch, none
+Repeated on a newer tree: the same KASAN report without the change, none
 with it.  With memcgs removed during the fallback wait, or with sync(2)
 and three failed allocations, the file contents were intact afterwards.
 

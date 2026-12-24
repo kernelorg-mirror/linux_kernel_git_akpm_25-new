@@ -2,13 +2,14 @@ From: Andrew Morton <akpm@linux-foundation.org>
 Subject: mm/page-writeback: fix the global and memcg domains blocking each other's rate updates
 Date: Sun, 20 Dec 2026 12:00:00 -0800
 
-Tasks writing in a memcg are throttled at a rate which does not follow
-the device.  With 64 random writers in a 2G memcg, the rate never came
-within 2x of the device's share in 15 seconds, and the memcg's dirty
-pages sat at 2.9 times its setpoint.
+Buffered writes in a memcg can alternate between long throttling pauses
+and bursts because the writeback rate estimate does not track the device.
+With 64 random writers, dirty pages reached 2.9 times the memcg setpoint
+while the rate failed to settle within 15 seconds.
 
-After io.max cut a memcg's wb to 200MB/s, the rate never followed it
-down in a 30 second run.
+After io.max reduced a wb to 200 MB/s, its rate still failed to follow
+the slower device in a 30-second run.  Applications see irregular write
+latencies long after an I/O limit changes.
 
 balance_dirty_pages() uses the lower of the global and memcg position
 ratios.  But __wb_update_bandwidth() updates the same dirty_ratelimit
@@ -25,22 +26,28 @@ Keep updating both domains' dirty limits, but update dirty_ratelimit
 only once, using the lower position ratio as balance_dirty_pages() does.
 With no memcg domain the global update is unchanged.
 
-This needs the preceding dirty count fix.  With stale memcg counts the
-selected ratio can be zero long after the pages have been cleaned.
+This needs "mm/memcontrol: fix dirty throttling stalls caused by stale
+page counts".  With stale memcg counts the selected ratio can be zero
+long after the pages have been cleaned.
 
 With 64 random writers the rate settled within a factor of two of
-write_bw / 64 after 6.4 seconds with both patches.  Neither patch alone
-did so in 15 seconds.  The ratio of dirty pages to setpoint over the
-last 10 seconds was 2.94 without either patch, 1.13 with the count fix
-alone and 1.08 with both.
+write_bw / 64 after 6.4 seconds with "mm/memcontrol: fix dirty
+throttling stalls caused by stale page counts" and "mm/page-writeback:
+fix the global and memcg domains blocking each other's rate updates".
+Neither patch alone did so in 15 seconds.  The ratio of dirty pages to
+setpoint over the last 10 seconds was 2.94 on mm-new, 1.13 with
+"mm/memcontrol: fix dirty throttling stalls caused by stale page counts"
+and 1.08 with both patches.
 
 In the io.max test the limit changed at t=10s and the rate caught up at
 t=16.8s.
 
-Tasks are now paced instead of stopped and released at the limit, so
-random writers get fewer free rewrites of still-dirty pages.  With 64
-writers the median fell from 2.77M IOPS with the count fix alone to
-1.38M with both patches.  Both wrote about 50GB to the device.
+Tasks are now throttled instead of stopped and released at the limit, so
+random writers rewrite still-dirty pages fewer times.  With 64
+writers the median fell from 2.77M IOPS with "mm/memcontrol: fix dirty
+throttling stalls caused by stale page counts" to 1.38M with that patch
+and "mm/page-writeback: fix the global and memcg domains blocking each
+other's rate updates".  Both wrote about 50GB to the device.
 
 Fixes: c2aa723a6093 ("writeback: implement memcg writeback domain based throttling")
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
@@ -51,9 +58,10 @@ Cc: Tejun Heo <tj@kernel.org>
 Cc: <stable+noautosel@kernel.org> # worse with stale memcg counts
 ---
 Tested on x86_64, 64 CPUs, 32G, XFS on a 12G RAM disk: mm-new, mm-new
-with this patch, mm-new with the earlier patch in this series
-("mm/memcontrol: fix dirty throttling stalls caused by stale page counts"),
-and mm-new with both.
+with "mm/page-writeback: fix the global and memcg domains blocking
+each other's rate updates", mm-new with "mm/memcontrol: fix dirty
+throttling stalls caused by stale page counts", and mm-new with
+both the dirty-count and rate-update changes.
 
 Correctness, with KASAN and lockdep
  - 12 boots, no kernel report
@@ -61,23 +69,24 @@ Correctness, with KASAN and lockdep
    the smaller pos_ratio
 
 Kernels for the rows below: performance config, one .config for all
-four, CONFIG_CPA_DEBUG off.  Values are in the order mm-new / this patch
-alone / earlier patch alone / both.
+four, CONFIG_CPA_DEBUG off.  Values are in the order
+mm-new / the rate-update change
+alone / the count change alone / both changes.
 
 64 random 4k writers, 16M files, one 2G memcg, 15 seconds
- - IOPS: 16.31M / 15.66M / 3.17M / 1.38M (three more runs: earlier
-   patch alone 2.94M, 2.60M, 1.93M; both 1.38M, 1.51M, 1.33M)
+ - IOPS: 16.31M / 15.66M / 3.17M / 1.38M (three more runs: count
+   change alone 2.94M, 2.60M, 1.93M; both 1.38M, 1.51M, 1.33M)
  - rate within 2x of write_bw / 64 and staying there: never / never /
    never / from 6.4 s (repeats with both: 4.63, 6.47 and 5.29 s)
  - dirty / setpoint over the last 10 s: 2.94 / 2.93 / 1.13 / 1.08
  - zero-rate throttle events: 5060 / 18912 / 23722 / 598
  - writers' CPU: 899 / 871 / 73 / 35 seconds
 
-Why the IOPS fall: with the earlier patch alone and with both, the
+Why the IOPS fall: with the count change alone and with both, the
 writers dirty and write the same 49-50GB in 15 seconds.
 
-The earlier patch alone does 2.2-3.4 write()s per dirtied page, both
-patches 1.6-1.8.  Uniform random writes with 0.37 of the file dirty give
+The count change alone does 2.2-3.4 write()s per dirtied page, both
+changes 1.6-1.8.  Uniform random writes with 0.37 of the file dirty give
 1.58, so the extra writes are rewrites of pages which were still dirty.
 
 One sequential writer, 512M memcg
@@ -92,14 +101,15 @@ io.max wbps=200MB/s set at 10 s of a 30 s run
    16.8 s (6.8 s after the cut)
  - most pages over the memcg limit: 102178 / 102302 / 578 / 327
 
-On a virtio-blk disk throttled to 200MB/s, with the whole series and
-Liz Fong-Jones's patches applied, the rate followed an io.max cut to
+On a virtio-blk disk throttled to 200MB/s, with both the
+dirty-count and rate-update changes and
+Liz Fong-Jones's writeback changes applied, the rate followed an io.max cut to
 50MB/s in 4.3 and 4.8 seconds, against 10.5 and 9.8 seconds on mm-new.
 
-With the same patches the rate settled in 5.0-7.6 seconds on the RAM
+With the same changes the rate settled in 5.0-7.6 seconds on the RAM
 disk and 7.0-9.1 seconds on the virtio-blk disk, 4 runs each.
 
-Adding this patch to the earlier one
+Adding rate-update change to the earlier one
  - 64 writers in one memcg, the job above: 2.77M -> 1.38M IOPS (medians)
  - a second 64-writer job with other file sizes: 9% fewer IOPS
  - 64 memcgs with one writer each, the 1M appends, one sequential
@@ -109,8 +119,9 @@ Adding this patch to the earlier one
  - 8 memcgs of 16G, so that the global domain throttles: 14283MB/s
    without, 14092MB/s with
 
-Without the earlier patch the stale rstat counts can make pos_ratio 0,
-and this patch then steps dirty_ratelimit down to 2-100MB/s.  64 writers
+Without the count change the stale rstat counts can make pos_ratio 0,
+and the rate-update change then steps dirty_ratelimit down to
+2-100MB/s.  64 writers
 lost 13% and 47% of their IOPS in two runs.
 
 Without cgroup writeback and on cgroup v1 there is no memcg domain, so
@@ -118,7 +129,7 @@ only the global domain supplies the rate.
 
 Checked with CONFIG_CGROUP_WRITEBACK=n, on the 20 MB/s disk with 64
 random 4k writers in the root cgroup and vm.dirty_bytes set.  Three runs
-without the series, and with it:
+without either change, then with both changes:
  - IOPS: 8303, 7886, 8030 and 8247, 8062, 8073 (job set one); 56128,
    52873, 55972 and 55963, 53271, 56587 (job set two)
  - p99 write latency: 208.7 ms in every run
@@ -127,8 +138,9 @@ Limits
  - with a single writer per wb dirty_ratelimit can still decay to near
    zero while a small memcg limit holds the writer: a writer held at the
    limit dirties at write_bw, so the update carries no new information
- - the writer still ran at the device's speed.  With the whole series, a
-   lone writer on 200MB/s and 20MB/s disks had equal throughput and a
+ - the writer still ran at the device's speed.  With both
+   dirty-count and rate-update changes, a lone writer on
+   200MB/s and 20MB/s disks had equal throughput and a
    worst write latency of 21ms against 2444ms, and 677ms against 11275ms
  - under a dirty limit too small for its writers the rate fell towards
    zero, and took about 25 seconds to climb back once the limit was

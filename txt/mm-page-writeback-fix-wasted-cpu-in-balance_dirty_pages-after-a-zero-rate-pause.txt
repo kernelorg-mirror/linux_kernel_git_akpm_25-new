@@ -2,74 +2,79 @@ From: Andrew Morton <akpm@linux-foundation.org>
 Subject: mm/page-writeback: fix wasted CPU in balance_dirty_pages() after a zero-rate pause
 Date: Sun, 20 Dec 2026 12:00:00 -0800
 
-After a zero-rate pause a writer can keep calling balance_dirty_pages()
-on every buffered-write chunk, including rewrites of already dirty
-pages.  On a 20 MB/s disk, 256 writers doing 4k writes spent 21% of
-their task time in calls made with current->nr_dirtied_pause == 0.
+After task_ratelimit reaches zero, buffered writers can spend CPU
+entering dirty throttling again on every 4K chunk, even when they only
+rewrite pages that are already dirty.  On a 20 MB/s disk with 256 writers,
+these calls consumed 21% of the writers' task time without increasing
+device throughput.
 
-wb_min_pause() can return a batch of zero pages when task_ratelimit is
-zero.  After sleeping, balance_dirty_pages() stores that batch and goes
-round the loop.  When the rate recovers but the calculated pause is too
-short to sleep, the writer can leave the loop with the old zero batch.
-balance_dirty_pages_ratelimited_flags() then calls balance_dirty_pages()
-again even if the writer has dirtied no more pages.
+wb_min_pause() can calculate a zero nr_dirtied_pause when task_ratelimit
+is zero.  After sleeping, balance_dirty_pages() stores that value and
+loops again.  When the rate recovers but the calculated pause is too
+short to sleep, the writer can leave the loop with nr_dirtied_pause still
+zero.  balance_dirty_pages_ratelimited_flags() then calls
+balance_dirty_pages() again even if the writer has dirtied no more pages.
 
-On that exit, if the old batch was zero, store the batch calculated for
+On that exit, if nr_dirtied_pause is zero, store the value calculated for
 the current rate.  This leaves the dirty_paused_when accounting in place.
-The new batch can itself round to zero.
+The new value can itself round to zero.
 
 With 64 random writers in a 2G memcg on the 20 MB/s disk, 17455 calls
 in 30 seconds started with a zero batch.  Of these, 13805 left it at
-zero.  With the patch the latter count fell to 7 and the CPU share fell
+zero.  With the change the latter count fell to 7 and the CPU share fell
 from 6.9% to 0.1%.  Throughput, device rate and dirty overshoot were
 unchanged in that test.
 
-With 256 writers the worst write latency rose from 2.2-3.5 to 6.1-6.6
-seconds in the initial comparison.  Later runs with other writeback
-fixes on both sides did not reproduce a consistent increase.
-
 Cc: "Matthew Wilcox (Oracle)" <willy@infradead.org>
 Cc: Jan Kara <jack@suse.cz>
+Cc: Al Viro <viro@zeniv.linux.org.uk>
+Cc: Christian Brauner <brauner@kernel.org>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Jia Zhu <zhujia.zj@bytedance.com>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Julian Sun <sunjunchao@bytedance.com>
+Cc: Kemeng Shi <shikemeng@huaweicloud.com>
+Cc: Kendall Clark <k@pentad.ai>
+Cc: Liz Fong-Jones <lizf@honeycomb.io>
+Cc: Michal Hocko <mhocko@kernel.org>
+Cc: Muchun Song <muchun.song@linux.dev>
+Cc: Roman Gushchin <roman.gushchin@linux.dev>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Tejun Heo <tj@kernel.org>
+Cc: Viacheslav Dubeyko <vdubeyko@coreweave.com>
 ---
+Comparison below: without and with "mm/page-writeback: fix wasted CPU in
+  balance_dirty_pages() after a zero-rate pause".
+
 Tested with 64 CPUs, buffered writes to XFS on a 20 MB/s disk, a 200 MB/s
 disk and a RAM disk, with both dirty-throttling fixes applied.
 Performance config, CONFIG_CPA_DEBUG off, one run per row.
 
 CPU spent in calls made with nr_dirtied_pause == 0, as a share of the
 writers' task time
-                              without   this patch  doubling variant
- 64 writers, RAM disk           0.22%      0.00%        0.00%
- 64 writers, 200 MB/s disk      0.44%      0.02%        0.02%
- 64 writers, 20 MB/s disk       6.93%      0.10%        0.00%
- 2 writers, 4k, 64M             0.02%      0.02%        0.02%
- 256 writers, 20 MB/s disk     21.2%       1.95%        2.59%
+                              without      with
+ 64 writers, RAM disk           0.22%      0.00%
+ 64 writers, 200 MB/s disk      0.44%      0.02%
+ 64 writers, 20 MB/s disk       6.93%      0.10%
+ 2 writers, 4k, 64M             0.02%      0.02%
+ 256 writers, 20 MB/s disk     21.2%       1.95%
 
 On the 20 MB/s disk the calls which left with nr_dirtied_pause == 0 fell
 from 13805 to 7.  Throughput, device rate and dirty overshoot were
 unchanged in every row.
 
 SIGKILL of a writer sleeping in a pause: it exits in 13 ms with and
-without the patch.
-
-Cost: 256 4k writers on the 20 MB/s disk, two runs
-                              without     this patch   doubling variant
- worst write latency, ms     2230, 3507   6561, 6102   4881, 7479
- p99, ms                       401, 367    583, 493     480, 642
- mean, ms                      48-49        48-49        48-49
-
-This looked like the cost of letting released tasks carry a batch of
-pages.  The later comparison below, with more runs of the workload, does
-not bear that out.  The doubling variant did no better here.
+without the change.
 
 cgroup v1 memcg, 64 random 4k writers, balance_dirty_pages() calls which
-left with nr_dirtied_pause == 0: 241 of 28773 without the series (16 a
+left with nr_dirtied_pause == 0: 241 of 28773 without the change (16 a
 second), 0 of 27012 with it; IOPS 59230 and 59040.
 
 CONFIG_CGROUP_WRITEBACK=n, global domain only, 64 random 4k writers on
 the 20 MB/s disk for 15 seconds, calls which left with nr_dirtied_pause
-== 0, without the series and with it:
+== 0, without the change and with it:
  - 15997 of 19880 without; 2144 of 6597, 3359 of 7264 and 0 of 5957 in
-   three runs with the series
+   three runs with the change
  - per second, in the first job: 1066 without, 143, 224 and 0 with
  - IOPS and p99 write latency unchanged (p99 208.7 ms in every run)
 
@@ -77,14 +82,11 @@ The smallest reduction in the count was from 15997 to 3359, about
 4.8-fold.
 
 Repeated on a newer tree, with all of this writeback work on both sides
-except for this patch on one of them, 20 MB/s disk, 30 seconds
+except for "mm/page-writeback: fix wasted CPU in
+balance_dirty_pages() after a zero-rate pause" on one of
+them, 20 MB/s disk, 30 seconds
  - calls which left with nr_dirtied_pause == 0: 7967 -> 0 with 64
    writers, 35407 -> 29 with 256
  - 256 writers, p99 write latency: 0.62-0.87 s without, 0.46-1.04 s with
  - worst write latency: 7.2-11.8 s without, 4.7-10.8 s with
  - SIGKILL of a writer in a pause: 2-3 ms in 10 of 10 runs with
-
-Restarting at one page instead of the computed value was tried too: p99
-0.83-1.04 s, no better.
-
-No existing fix was found in the queue, mm-new or lore.

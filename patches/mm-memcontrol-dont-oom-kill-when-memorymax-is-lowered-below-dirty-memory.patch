@@ -2,76 +2,50 @@ From: Andrew Morton <akpm@linux-foundation.org>
 Subject: mm/memcontrol: wait for writeback before invoking OOM on a memory.max write
 Date: Tue, 22 Dec 2026 18:11:17 -0800
 
-Patch series "mm/memcg: wait for writeback when shrinking memory.max and
-memory.high".
+A blocking write that lowers memory.max below dirty page cache can
+kill application tasks within milliseconds, even though writeback and
+reclaim could bring usage under the requested limit.  In one test
+memory_max_write() exhausted its 16 retries in 13 ms before invoking
+the OOM killer.  It should wake writeback and wait for reclaim.
 
-A blocking write to memory.max can use up all 16 reclaim attempts in
-30ms and start killing tasks even though writeback could make enough
-memory reclaimable.  A write to memory.high can similarly give up and
-return while the usage is still above the new limit.
+Both memory.max and memory.high govern charged memory, including anonymous
+memory, file cache and kernel memory.  Dirty page cache matters here
+because reclaim cannot discard it until writeback cleans it.  Writeback
+itself does not lower memory.current; reclaim must then evict the clean
+pages.
 
-Give writeback time to make progress in both cases.  To avoid extending
-the wait for each page reclaimed, require a net drop of at least 2 MiB
-in usage before restoring the retries.  Neither patch changes O_NONBLOCK
-writes or charging.
-
-Not fixed here: a task allocating in the memcg can still invoke the OOM
-killer while the memory.max writer waits for writeback.  The allocating
-task need not be the victim.  try_charge_memcg() has its own reclaim
-and retry loop, which can run out of retries before writeback completes.
-
-In tests of the two limit writers before adding the 2 MiB rule, the
-charge path invoked the OOM killer after lowering memory.max:
-
- - in 2 of 3 runs with 8 writers redirtying their files, a task holding
-   anonymous memory and a 300M cut
- - in 3 of 3 runs with 8 appending writers
- - in 2 of 2 runs with allocations continuing and 600M dirty on a
-   20MB/s disk
-
-Making the charging task wait avoided these kills, but the wait could
-expire while writeback was progressing and a SIGKILLed waiter took up
-to 2 seconds to die.  A loop worker charging with GFP_NOIO waited 16
-seconds at a time for writeback which only it could complete, delaying
-fsfreeze for 55 seconds.
-
-We tried fixes for those cases, but a task on the charge slow path can
-hold locks needed by other cgroups.  A long wait there can stall
-unrelated tasks.  That change is not included.
-
-
-This patch (of 2):
-
-When memory.max is lowered below current usage without O_NONBLOCK,
-memory_max_write() can burn through its 16 retries in 13ms then start
-oom-killing things.  It should instead initiate writeback if needed and
-wait until usage has fallen to the new max.
-
-If reclaim freed nothing and dirty and writeback pages could cover the
-excess, count the first failure immediately and at most one a second
-thereafter.  Wake the flushers if too few pages are under writeback.
+If reclaim freed nothing, but dirty and writeback pages could account
+for enough memory to bring usage below memory.max, count the first
+failure immediately and at most one a second thereafter.  Wake the
+flushers if too few pages are under writeback.
 Between these attempts sleep for about 100ms and retry reclaim.  Don't
 sleep after counting a failure: the next step may be OOM handling
 rather than another reclaim attempt.
 
 Refresh the counts before deciding that writeback cannot make enough
-room.  In that case spend a retry immediately.  Use a killable timeout
-rather than reclaim_throttle(), which can return without sleeping for
-io_uring workers and other PF_USER_WORKER tasks.
+room.  In that case spend a retry immediately.  Wait with a timeout
+that a signal can interrupt instead of using reclaim_throttle(), which
+can return without sleeping for io_uring workers and other
+PF_USER_WORKER tasks.
 
-While retries remain, restore them when sampled usage has fallen by at
-least 2 MiB since the last reset.  Restoring them for each new low let
-one page of progress at a time keep the writer waiting for hours.
+While retries remain, restore them after memory.current has fallen by at
+least 2 MiB since the last reset.  Restoring them after every decrease,
+even a one-page decrease, let the writer wait for hours.  The 2 MiB
+threshold prevents a one-page decrease from restoring all retries, but
+successful reclaim and further 2 MiB decreases can extend the wait while
+usage continues to fall.
 
-The first and last of 16 counted failures are about 15 seconds apart
-if dirty and writeback pages continue to cover the excess.  This can
-delay a necessary kill on a stalled device.  It is not a deadline:
-successful reclaim calls do not spend retries and another 2 MiB drop
-can restore them.  Conversely, a device which completes large batches
-at long intervals can look stalled between completions.
+Only the blocking limit writer changes.  A concurrent charge can
+still invoke the OOM killer through try_charge_memcg().  The
+O_NONBLOCK path is unchanged: it bypasses this wait and returns without
+synchronous reclaim.
 
-This changes only the blocking limit writer.  A concurrent charge can
-still invoke the OOM killer.
+If dirty and writeback pages account for enough memory to bring usage
+below memory.max, the first and last of 16 counted failures are about 15
+seconds apart.  This can
+delay a necessary kill on a stalled device.  Conversely, a device
+which completes large batches at long intervals can look stalled
+between completions.
 
 Fixes: b6e6edcfa405 ("mm: memcontrol: reclaim and OOM kill when shrinking memory.max below usage")
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
@@ -83,6 +57,9 @@ Cc: Roman Gushchin <roman.gushchin@linux.dev>
 Cc: Tejun Heo <tj@kernel.org>
 Cc: <stable@vger.kernel.org>
 ---
+Comparison below: without and with "mm/memcontrol: wait for writeback
+  before invoking OOM on a memory.max write".
+
 Earlier tests of the limit writer, before the 2 MiB reset rule, on
 x86_64 with and without the other writeback changes.  Function tests
 used 8-CPU KVM guests, 3 runs each unless noted.  Only OOM kills
@@ -107,7 +84,7 @@ KASAN and lockdep kernel, no report in any run
  - ext4, vfat, exfat and NFS 4.1: no kill; on vfat every reclaim call
    frees something, so both kernels behave alike there
  - pages whose inode belongs to a sibling memcg's wb, live or dying: no
-   kill (without the patch, a kill after 0.09 s)
+   kill (without the change, a kill after 0.09 s)
  - io_uring with IOSQE_ASYNC: waited 13.7 s on 0.7 s of CPU, no kill;
    cancel and SIGKILL end the write within 86 ms
  - SIGKILL, SIGTERM, SIGSTOP, freezing, rmdir, a superseding write, I/O

@@ -2,10 +2,11 @@ From: Andrew Morton <akpm@linux-foundation.org>
 Subject: mm/memcontrol: fix memcg freeing stalls behind slow foreign writeback
 Date: Mon, 21 Dec 2026 23:12:55 -0800
 
-mem_cgroup_css_free() waits for the memcg's in-flight foreign flushes, so
-freeing a memcg can take as long as writing another memcg's dirty data to a
-slow or throttled device.  Jia Zhu saw 45 second waits and hung task
-warnings with a disk throttled to 2 MiB/s.
+One slow foreign writeback can keep a memcg from being freed for tens of
+seconds and hold up unrelated cgroup frees queued on the same CPU.  Jia
+Zhu saw 45-second waits and hung-task warnings with a disk limited to 2
+MiB/s.  Removing one cgroup can thus leave other dying cgroups waiting for
+a different cgroup's disk I/O.
 
 The waiter is a work item on cgroup_free_wq, which is per-cpu with
 max_active 1, so other cgroup frees queued on that CPU wait behind it.
@@ -15,16 +16,16 @@ embedded in struct mem_cgroup.  Have each foreign flush work hold a
 reference on that memcg's css instead, and remove the wait.  The memcg
 cannot then be freed until the works have finished.
 
-The memcg was already retained until completion.  The reference now
-delays css release too, so the dying controller remains counted in
-cgroup.stat's nr_dying_subsys_memory.  Other frees on that CPU no
-longer wait behind this one.  The flush itself is no faster.
+The memcg was already retained until completion.  The reference now delays
+css release too, so the dying controller remains counted in cgroup.stat's
+nr_dying_subsys_memory.  Other frees on that CPU no longer wait behind
+this one.  The flush itself is no faster.
 
-Julian Sun proposed allocating the completions separately in 2025 [1].
-That was not merged.  Instead, commit 1888635532fb ("writeback: Wake
-up waiting tasks when finishing the writeback of a chunk.") woke the
-waiter to quieten the hung task detector.  This does not help while the
-work is still queued and leaves the waiter occupying cgroup_free_wq.
+Julian Sun proposed allocating the completions separately in 2025 [1]. 
+That was not merged.  Instead, commit 1888635532fb ("writeback: Wake up
+waiting tasks when finishing the writeback of a chunk.") woke the waiter
+to quieten the hung task detector.  This does not help while the work is
+still queued and leaves the waiter occupying cgroup_free_wq.
 
 Link: https://lore.kernel.org/20250917212959.355656-1-sunjunchao@bytedance.com [1]
 Fixes: 97b27821b485 ("writeback, memcg: Implement foreign dirty flushing")
@@ -39,7 +40,17 @@ Cc: Tejun Heo <tj@kernel.org>
 Cc: Jan Kara <jack@suse.cz>
 Cc: Christian Brauner <brauner@kernel.org>
 Cc: Julian Sun <sunjunchao@bytedance.com>
+Cc: Al Viro <viro@zeniv.linux.org.uk>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Kemeng Shi <shikemeng@huaweicloud.com>
+Cc: Kendall Clark <k@pentad.ai>
+Cc: Liz Fong-Jones <lizf@honeycomb.io>
+Cc: "Matthew Wilcox (Oracle)" <willy@infradead.org>
+Cc: Viacheslav Dubeyko <vdubeyko@coreweave.com>
 ---
+Comparison below: without and with "mm/memcontrol: fix memcg freeing stalls
+  behind slow foreign writeback".
+
 v2: dropped the "at most MEMCG_CGWB_FRN_CNT flushes" claim (two dirtiers
 can both see frn->done.cnt == 1 and queue a flush for one record; each
 work takes its own reference, so that is harmless here), said what a
@@ -48,7 +59,7 @@ pinned memcg costs, updated the comment on wb_writeback_work.done.
 Tested on x86_64 with ext4, holding one foreign flush for 25 seconds
 before finish_writeback_work().
 
-Without the patch, the memcg's mem_cgroup_css_free() ran during the hold
+Without the change, the memcg's mem_cgroup_css_free() ran during the hold
 and its worker blocked until the hold ended.  That was seen in one of three
 runs; the other two showed no blocked worker.
 
