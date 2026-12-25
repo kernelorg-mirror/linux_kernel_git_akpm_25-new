@@ -4,83 +4,77 @@ Date: Sun, 20 Dec 2026 12:00:00 -0800
 
 Patch series "mm: fix writeback and memcg limit bugs".
 
-Problems found in the mainline code (* means "Fixed in this series").  All
-were reproduced at runtime.  #3 and #7 needed artificially widened race
-windows:
+Viacheslav's fix [5] prompted me to do some testing of memcg writeback. 
+Initial results said "not good", so down the rabbithole we went...
 
-Dirty throttling can leave a memory cgroup far above its limit while
-writers stall for seconds. Lowering memory.max below dirty page-cache
-usage can also invoke the memcg OOM killer before writeback and reclaim
-have brought usage below the limit.
+Problems found in 7.4-rc6 (* means fixed by this series).  Items 3, 7 and
+8 needed artificially widened race windows.  Item 4 was fixed separately
+by Liz Fong-Jones's "writeback: let foreign flushes reach dying cgwbs"
+series.
 
-This series fixes the stale accounting, dirty-ratelimit, writeback
-bandwidth, writeback-instance lifetime, and memcg limit handling bugs
-described below. It also fixes wasted CPU time after a zero-rate pause.
-Two further dirty-throttling limitations remain; they are not fixed here.
+ 1: * Dirty throttling can use stale memcg page counts because rstat is
+      not flushed for every small change. Writers can stall at a zero
+      rate while dirty pages push the memcg far over its limit.
 
-Problems found in mainline (* means fixed by this series). Items 3 and 7
-required widening the race window. Item 4 was fixed separately by
-Liz Fong-Jones's "writeback: let foreign flushes reach dying cgwbs"
-series. Items 5 and 6 remain unfixed.
+ 2: * Global and memcg dirty-rate updates share
+      wb->balanced_dirty_ratelimit. An update in one domain can inflate
+      the rate used by the other, leaving it out of step with io.max.
 
- 1: * Dirty-throttling decisions can use stale memcg dirty-page
-      counts.  Small counter changes are not reflected in rstat until the
-      batch threshold is reached.  balance_dirty_pages() and
-      wb_over_bg_thresh() can therefore miss a memcg's dirty pages. 
-      Writers can stall for seconds at a zero rate while the memcg remains
-      well over its limit.
+ 3: * __wb_update_bandwidth() can read jiffies before waiting for
+      wb->list_lock. A concurrent update can make the elapsed time wrap,
+      setting the write bandwidth to zero.
 
- 2: * Global and memcg writeback domains can interfere with each
-      other's dirty-rate updates.  __wb_update_bandwidth() updates the
-      shared wb->balanced_dirty_ratelimit from both domains, so one domain
-      can inflate the estimate used by the other.  The resulting rate can
-      stay near 100 MB/s and fail to follow io.max.
+ 4:   Foreign flushers can miss dirty pages on a removed memcg's
+      writeback instance, slowing writes to files reused after rmdir.
+      Fixed separately by Liz Fong-Jones's "writeback: let foreign
+      flushes reach dying cgwbs" series.
 
- 3: * __wb_update_bandwidth() can use an old jiffies value after
-      waiting for wb->list_lock.  A concurrent updater can store a newer
-      bw_time_stamp first.  The elapsed-time calculation then wraps and
-      write bandwidth is set to zero.
+ 5:   A new writeback instance starts with a 100 MB/s bandwidth
+      estimate and can take seconds to converge. On fast storage, this
+      can limit writeback for a small memcg. This remains unfixed.
 
- 4:   Dirty pages on a removed memcg's writeback instance can be
-      missed by foreign flushers, leaving files reused after rmdir to
-      write slowly.  Fixed separately by Liz Fong-Jones's "writeback: let
-      foreign flushes reach dying cgwbs" series.
+ 6:   With one writer per writeback instance, dirty_ratelimit can take
+      longer than 15 seconds to approach the write bandwidth. This
+      remains unfixed.
 
- 5:   A new writeback instance starts with the INIT_BW estimate of 100
-      MB/s and takes seconds to converge.  On a fast device, this can
-      limit how quickly a small memcg's dirty pages are written.  Starting
-      from the backing-device bandwidth was tried, but overestimated
-      bandwidth on slow devices.  This issue remains unfixed.
+ 7: * cgwb_debug_stats_show() can use a writeback instance after its
+      lifetime ends. KASAN reported a use-after-free when the list walk
+      continued from a pinned instance after dropping RCU protection.
 
- 6:   With one writer per writeback instance, dirty_ratelimit may not
-      approach the write bandwidth within 15 seconds.  The rate update
-      runs once per 200 ms.  This issue remains unfixed.
+ 8: * After GFP_ATOMIC allocation fails, bdi_split_work_to_wbs() can
+      use a writeback instance after its lifetime ends. Its list walk
+      can continue from a pinned instance after dropping RCU protection.
 
- 7: * Writeback-instance list walks can use a freed instance after
-      dropping RCU protection and continuing from a pinned instance. 
-      KASAN reported a use-after-free in cgwb_debug_stats_show(); a
-      separate race can reach bdi_split_work_to_wbs() after GFP_ATOMIC
-      allocation failure.
+ 9: * Lowering memory.max below dirty page-cache usage can invoke memcg
+      OOM before writeback and reclaim bring usage below the limit.
+      memory.high does not invoke OOM, but usage can remain over the limit.
 
- 8: * Lowering memory.max below dirty page-cache usage can invoke
-      memcg OOM before writeback and reclaim bring usage below the limit. 
-      memory_max_write() can give up after repeated reclaim calls make no
-      progress.  A memory.high write does not invoke OOM, but can return
-      while usage remains above the limit.
+10: * After a zero-rate pause, nr_dirtied_pause can remain zero.
+      balance_dirty_pages() then runs on every write(), wasting CPU time.
 
- 9: * After a zero-rate pause, nr_dirtied_pause can remain zero.  A
-      task then calls balance_dirty_pages() on every write(), wasting CPU
-      time.
+11: * Releasing a writeback instance can wait for a bdi_wq worker slot
+      even when it has no pending work. If all slots are blocked on I/O,
+      cgwb_release_mutex stalls later releases on that backing device.
 
-10: * Releasing a writeback instance can stall when all bdi_wq
-      worker slots are blocked on I/O, even if the instance has no pending
-      work.  Holding cgwb_release_mutex during the wait can stall later
-      releases on the same backing device.
+12: * mem_cgroup_css_free() can wait for slow foreign writeback on the
+      per-CPU cgroup_free_wq. That can delay unrelated cgroup frees on
+      the same CPU.
 
-11: * mem_cgroup_css_free() can wait for foreign writeback on the
-      per-CPU cgroup_free_wq.  Slow writeback can therefore delay freeing
-      unrelated cgroups on that CPU.
+Throughout development and testing I took careful note of Meta's
+isolation/contention issues which Shakeel is addressing in [4].  Best I
+can tell, these changes don't reintroduce such problems.
 
+I didn't cc:stable on [01] and [02].  Some workloads out there will be
+dependent upon their ability to wildly exceed memory limits with dirty
+pagecache - if Linux were to suddenly start doing what it is supposed to
+do, those workloads would get a big surprise.  With [01] and [02] in
+place, those workloads may require increased memory.max/high.
+
+I was generally cautious in my cc:stable recommendations, particularly on
+[09] and [10].  Please check,
+
+Julian, Jia, Kendall: the various issues you've been hitting should all be
+addressed here - please test.
 
 
 This patch (of 10):
@@ -117,11 +111,10 @@ A burst of writes can now be throttled at the next dirty-limit check
 rather than finishing before the counts catch up.
 
 64 CPUs, XFS on a RAM disk (about 3.7GB/s) and on a virtio-blk disk
-throttled to 200MB/s.  The RAM disk rows have [2] on both
-kernels.  The PostgreSQL and 200MB/s rows include
-"mm/page-writeback:
-fix the global and memcg domains blocking each other's rate
-updates", [2], and other writeback changes.
+throttled to 200MB/s.  The RAM disk rows have [2] on both kernels.  The
+PostgreSQL and 200MB/s rows include "mm/page-writeback: fix the global and
+memcg domains blocking each other's rate updates", [2], and other
+writeback changes.
 
 Stalls                                        without       with
   1M append after fdatasync(), over 100ms      19 of 42     0 of 42
@@ -155,16 +148,17 @@ stop early.  mem_cgroup_wb_stats() now sums over all possible CPUs.
 
 That sum took 1.8% of CPU time with 64 writers in one memcg.  struct
 memcg_vmstats_percpu stayed at 1344 bytes in the x86_64 configuration
-tested: the three longs fit in padding.
-cgroup v1 has no wb per memcg, so it does not do the counting.
+tested: the three longs fit in padding.  cgroup v1 has no wb per memcg, so
+it does not do the counting.
 
 Link: https://lore.kernel.org/20240118184235.618164-1-shakeelb@google.com [1]
 Link: https://lore.kernel.org/20261015-wb-dying-cgwb-flush-v7-0-9278d9ebaf5d@honeycomb.io [2]
 Link: https://lore.kernel.org/CANR4Qds=kqfT=X1ZDjRSVd=f4PYyquHtB-idomTmRcBc+Oi0Bg@mail.gmail.com [3]
+Link: https://lore.kernel.org/20261122024737.2741569-1-shakeel.butt@linux.dev [4]
 Fixes: d9b3ce8769e3 ("mm: writeback: ratelimit stat flush from mem_cgroup_wb_stats")
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
 Reported-by: Viacheslav Dubeyko <vdubeyko@coreweave.com>
-Closes: https://lore.kernel.org/20261218220842.97513-1-vdubeyko@coreweave.com
+Closes: https://lore.kernel.org/20261218220842.97513-1-vdubeyko@coreweave.com [5]
 Cc: Jan Kara <jack@suse.cz>
 Cc: Johannes Weiner <hannes@cmpxchg.org>
 Cc: Kendall Clark <k@pentad.ai>
@@ -175,7 +169,12 @@ Cc: Muchun Song <muchun.song@linux.dev>
 Cc: Roman Gushchin <roman.gushchin@linux.dev>
 Cc: Shakeel Butt <shakeel.butt@linux.dev>
 Cc: Tejun Heo <tj@kernel.org>
-Cc: <stable+noautosel@kernel.org> # enforces dirty limits, which slows some loads
+Cc: Al Viro <viro@zeniv.linux.org.uk>
+Cc: Christian Brauner <brauner@kernel.org>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Jia Zhu <zhujia.zj@bytedance.com>
+Cc: Julian Sun <sunjunchao@bytedance.com>
+Cc: Kemeng Shi <shikemeng@huaweicloud.com>
 ---
 Tested on x86_64: 64 CPUs, 32G, XFS on a 12G RAM disk and on a virtio-blk
 disk throttled to 200MB/s (204-212MB/s measured through XFS).
@@ -271,7 +270,7 @@ Not tested: other architectures, PREEMPT_RT.
 
 --- a/mm/memcontrol.c~mm-memcontrol-fix-dirty-throttling-stalls-caused-by-stale-page-counts
 +++ a/mm/memcontrol.c
-@@ -667,6 +667,14 @@ static inline int memcg_events_index(enu
+@@ -688,6 +688,14 @@ static inline int memcg_events_index(enu
  	return mem_cgroup_events_index[idx];
  }
  
@@ -286,7 +285,7 @@ Not tested: other architectures, PREEMPT_RT.
  struct memcg_vmstats_percpu {
  	/* Stats updates since the last flush */
  	unsigned long			stats_updates;
-@@ -675,6 +683,11 @@ struct memcg_vmstats_percpu {
+@@ -696,6 +704,11 @@ struct memcg_vmstats_percpu {
  	struct memcg_vmstats_percpu __percpu	*parent_pcpu;
  	struct memcg_vmstats			*vmstats;
  
@@ -298,7 +297,7 @@ Not tested: other architectures, PREEMPT_RT.
  	/* The above should fit a single cacheline for memcg_rstat_updated() */
  
  	/* Local (CPU and cgroup) page state & events */
-@@ -789,6 +802,48 @@ static inline void memcg_rstat_updated(s
+@@ -810,6 +823,48 @@ static inline void memcg_rstat_updated(s
  	}
  }
  
@@ -347,7 +346,7 @@ Not tested: other architectures, PREEMPT_RT.
  static void __mem_cgroup_flush_stats(struct mem_cgroup *memcg, bool force)
  {
  	bool needs_flush = memcg_vmstats_needs_flush(memcg->vmstats);
-@@ -1015,6 +1070,7 @@ static void __mod_memcg_lruvec_state(str
+@@ -1036,6 +1091,7 @@ static void __mod_memcg_lruvec_state(str
  	val = memcg_state_val_in_pages(idx, val);
  	memcg_rstat_updated(memcg, val, cpu);
  	trace_mod_memcg_lruvec_state(memcg, idx, val);
@@ -355,7 +354,7 @@ Not tested: other architectures, PREEMPT_RT.
  
  	put_cpu();
  }
-@@ -3909,6 +3965,9 @@ struct wb_domain *mem_cgroup_wb_domain(s
+@@ -3930,6 +3986,9 @@ struct wb_domain *mem_cgroup_wb_domain(s
   * @wb's memcg.  File, dirty and writeback are self-explanatory.  Headroom
   * is a bit more involved.
   *
@@ -365,7 +364,7 @@ Not tested: other architectures, PREEMPT_RT.
   * A memcg's headroom is "min(max, high) - used".  In the hierarchy, the
   * headroom is calculated as the lowest headroom of itself and the
   * ancestors.  Note that this doesn't consider the actual amount of
-@@ -3921,13 +3980,20 @@ void mem_cgroup_wb_stats(struct bdi_writ
+@@ -3942,13 +4001,20 @@ void mem_cgroup_wb_stats(struct bdi_writ
  {
  	struct mem_cgroup *memcg = mem_cgroup_from_css(wb->memcg_css);
  	struct mem_cgroup *parent;

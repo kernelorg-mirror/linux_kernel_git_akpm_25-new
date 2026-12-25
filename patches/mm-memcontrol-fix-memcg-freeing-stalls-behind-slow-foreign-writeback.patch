@@ -2,11 +2,11 @@ From: Andrew Morton <akpm@linux-foundation.org>
 Subject: mm/memcontrol: fix memcg freeing stalls behind slow foreign writeback
 Date: Mon, 21 Dec 2026 23:12:55 -0800
 
-One slow foreign writeback can keep a memcg from being freed for
-tens of seconds and hold up unrelated cgroup frees queued on the same
-CPU.  Jia Zhu saw 45-second waits and hung-task warnings with a disk
-limited to 2 MiB/s.  Removing one cgroup can thus leave other dying cgroups
-waiting for a different cgroup's disk I/O.
+One slow foreign writeback can keep a memcg from being freed for tens of
+seconds and hold up unrelated cgroup frees queued on the same CPU.  Jia
+Zhu saw 45-second waits and hung-task warnings with a disk limited to 2
+MiB/s.  Removing one cgroup can thus leave other dying cgroups waiting for
+a different cgroup's disk I/O.
 
 The waiter is a work item on cgroup_free_wq, which is per-cpu with
 max_active 1, so other cgroup frees queued on that CPU wait behind it.
@@ -16,16 +16,16 @@ embedded in struct mem_cgroup.  Have each foreign flush work hold a
 reference on that memcg's css instead, and remove the wait.  The memcg
 cannot then be freed until the works have finished.
 
-The memcg was already retained until completion.  The reference now
-delays css release too, so the dying controller remains counted in
-cgroup.stat's nr_dying_subsys_memory.  Other frees on that CPU no
-longer wait behind this one.  The flush itself is no faster.
+The memcg was already retained until completion.  The reference now delays
+css release too, so the dying controller remains counted in cgroup.stat's
+nr_dying_subsys_memory.  Other frees on that CPU no longer wait behind
+this one.  The flush itself is no faster.
 
-Julian Sun proposed allocating the completions separately in 2025 [1].
-That was not merged.  Instead, commit 1888635532fb ("writeback: Wake
-up waiting tasks when finishing the writeback of a chunk.") woke the
-waiter to quieten the hung task detector.  This does not help while the
-work is still queued and leaves the waiter occupying cgroup_free_wq.
+Julian Sun proposed allocating the completions separately in 2025 [1]. 
+That was not merged.  Instead, commit 1888635532fb ("writeback: Wake up
+waiting tasks when finishing the writeback of a chunk.") woke the waiter
+to quieten the hung task detector.  This does not help while the work is
+still queued and leaves the waiter occupying cgroup_free_wq.
 
 Link: https://lore.kernel.org/20250917212959.355656-1-sunjunchao@bytedance.com [1]
 Fixes: 97b27821b485 ("writeback, memcg: Implement foreign dirty flushing")
@@ -41,6 +41,13 @@ Cc: Tejun Heo <tj@kernel.org>
 Cc: Jan Kara <jack@suse.cz>
 Cc: Christian Brauner <brauner@kernel.org>
 Cc: Julian Sun <sunjunchao@bytedance.com>
+Cc: Al Viro <viro@zeniv.linux.org.uk>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Kemeng Shi <shikemeng@huaweicloud.com>
+Cc: Kendall Clark <k@pentad.ai>
+Cc: Liz Fong-Jones <lizf@honeycomb.io>
+Cc: "Matthew Wilcox (Oracle)" <willy@infradead.org>
+Cc: Viacheslav Dubeyko <vdubeyko@coreweave.com>
 ---
 Comparison below: without and with "mm/memcontrol: fix memcg freeing stalls
   behind slow foreign writeback".
@@ -111,7 +118,7 @@ changed by this.
  }
  
  static void wb_queue_work(struct bdi_writeback *wb,
-@@ -1183,12 +1188,14 @@ out:
+@@ -1269,12 +1274,14 @@ out:
   * @memcg_id: target memcg css id
   * @reason: reason why some writeback work initiated
   * @done: target wb_completion
@@ -127,7 +134,7 @@ changed by this.
  {
  	struct backing_dev_info *bdi;
  	struct cgroup_subsys_state *memcg_css;
-@@ -1240,6 +1247,8 @@ int cgroup_writeback_by_id(u64 bdi_id, i
+@@ -1326,6 +1333,8 @@ int cgroup_writeback_by_id(u64 bdi_id, i
  		work->range_cyclic = 1;
  		work->reason = reason;
  		work->done = done;
@@ -138,7 +145,7 @@ changed by this.
  		ret = 0;
 --- a/include/linux/writeback.h~mm-memcontrol-fix-memcg-freeing-stalls-behind-slow-foreign-writeback
 +++ a/include/linux/writeback.h
-@@ -206,7 +206,8 @@ void wbc_detach_inode(struct writeback_c
+@@ -205,7 +205,8 @@ void wbc_detach_inode(struct writeback_c
  void wbc_account_cgroup_owner(struct writeback_control *wbc, struct folio *folio,
  			      size_t bytes);
  int cgroup_writeback_by_id(u64 bdi_id, int memcg_id,
@@ -147,10 +154,10 @@ changed by this.
 +			   struct cgroup_subsys_state *done_css);
  void cgroup_writeback_umount(struct super_block *sb);
  bool cleanup_offline_cgwb(struct bdi_writeback *wb);
- 
+ bool switch_replaced_cgwb(struct bdi_writeback *wb);
 --- a/mm/memcontrol.c~mm-memcontrol-fix-memcg-freeing-stalls-behind-slow-foreign-writeback
 +++ a/mm/memcontrol.c
-@@ -4042,13 +4042,14 @@ void mem_cgroup_wb_stats(struct bdi_writ
+@@ -4063,13 +4063,14 @@ void mem_cgroup_wb_stats(struct bdi_writ
   * bdi_writeback on the page owning memcg.  When balance_dirty_pages()
   * decides that the memcg needs to sleep due to high dirty ratio, it calls
   * mem_cgroup_flush_foreign() which queues writeback on the recorded
@@ -170,7 +177,7 @@ changed by this.
   */
  void mem_cgroup_track_foreign_dirty_slowpath(struct folio *folio,
  					     struct bdi_writeback *wb)
-@@ -4125,7 +4126,7 @@ void mem_cgroup_flush_foreign(struct bdi
+@@ -4146,7 +4147,7 @@ void mem_cgroup_flush_foreign(struct bdi
  			trace_flush_foreign(wb, frn->bdi_id, frn->memcg_id);
  			cgroup_writeback_by_id(frn->bdi_id, frn->memcg_id,
  					       WB_REASON_FOREIGN_FLUSH,
@@ -179,7 +186,7 @@ changed by this.
  		}
  	}
  }
-@@ -4598,12 +4599,7 @@ static void mem_cgroup_css_released(stru
+@@ -4619,12 +4620,7 @@ static void mem_cgroup_css_released(stru
  static void mem_cgroup_css_free(struct cgroup_subsys_state *css)
  {
  	struct mem_cgroup *memcg = mem_cgroup_from_css(css);
@@ -187,7 +194,7 @@ changed by this.
  
 -#ifdef CONFIG_CGROUP_WRITEBACK
 -	for (i = 0; i < MEMCG_CGWB_FRN_CNT; i++)
--		wb_wait_for_completion(&memcg->cgwb_frn[i].done);
+-		wb_wait_for_completion(&memcg->cgwb_frn[i].done, NULL);
 -#endif
  	if (cgroup_subsys_on_dfl(memory_cgrp_subsys) && !cgroup_memory_nosocket)
  		static_branch_dec(&memcg_sockets_enabled_key);

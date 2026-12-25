@@ -1,0 +1,77 @@
+From: Sasha Levin <sashal@kernel.org>
+Subject: ocfs2/dlm: do not leave a BLOCK MLE hashed without its reference
+Date: Mon, 21 Dec 2026 08:20:40 -0500
+
+When the node expected to master a lock name dies while a local task waits
+for that mastery in dlm_get_lock_resource(), the task hangs, unkillable,
+and when any node later masters the name the MLE is freed under it:
+
+  BUG: KASAN: slab-use-after-free in dlm_get_lock_resource+0x2d61/0x3370
+  Read of size 8 at addr ff1100001798c520 by task python3/441
+   dlm_get_lock_resource+0x2d61/0x3370
+   dlmlock+0x5e8/0x1d70
+  Freed by task 441:
+   __dlm_put_mle+0x3c7/0x5c0
+   dlm_get_lock_resource+0x2d34/0x3370
+  kernel BUG at fs/ocfs2/dlm/dlmmaster.c:224!
+
+A BLOCK MLE holds a base reference for the assert_master of the node it
+waits on.  When that node dies, dlm_clean_block_mle() drops the reference
+but leaves the MLE hashed as a BLOCK MLE, so a restarted
+dlm_clean_master_list() walk or a later assert_master drops it again.  It
+also detaches the MLE from heartbeat events before the node down is
+reported, so the waiter never restarts mastery.
+
+Drop the base reference together with the BLOCK entry: unhash the MLE if
+nobody waits on it, otherwise turn it into a MASTER MLE that stays
+attached to heartbeat events, so the waiter restarts mastery among the
+live nodes.
+
+Found while reading the code around a lockdep report from slockdep.
+
+Link: https://patch.msgid.link/20261221132041.1884170-1-sashal@kernel.org
+Fixes: 6714d8e86bf4 ("[PATCH] OCFS2: The Second Oracle Cluster Filesystem")
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reviewed-by: Joseph Qi <joseph.qi@linux.alibaba.com>
+Cc: Mark Fasheh <mark@fasheh.com>
+Cc: Joel Becker <jlbec@evilplan.org>
+Cc: Heming Zhao <heming.zhao@suse.com>
+
+ fs/ocfs2/dlm/dlmmaster.c |   19 +++++++++++++------
+ 1 file changed, 13 insertions(+), 6 deletions(-)
+
+--- a/fs/ocfs2/dlm/dlmmaster.c~ocfs2-dlm-do-not-leave-a-block-mle-hashed-without-its-reference
++++ a/fs/ocfs2/dlm/dlmmaster.c
+@@ -3361,17 +3361,24 @@ static void dlm_clean_block_mle(struct d
+ 		     "master\n", dead_node);
+ 		spin_unlock(&mle->spinlock);
+ 	} else {
+-		/* Must drop the refcount by one since the assert_master will
+-		 * never arrive. This may result in the mle being unlinked and
+-		 * freed, but there may still be a process waiting in the
+-		 * dlmlock path which is fine. */
++		/*
++		 * The base ref of a BLOCK mle belongs to the assert_master
++		 * of the expected master, which will never arrive. Drop it
++		 * together with the BLOCK entry. A local waiter keeps the
++		 * mle as a MASTER mle, still attached to heartbeat events so
++		 * that it sees the node down and restarts mastery.
++		 */
+ 		mlog(0, "node %u was expected master\n", dead_node);
++		if (mle->inuse)
++			mle->type = DLM_MLE_MASTER;
+ 		atomic_set(&mle->woken, 1);
+ 		spin_unlock(&mle->spinlock);
+ 		wake_up(&mle->wq);
+ 
+-		/* Do not need events any longer, so detach from heartbeat */
+-		__dlm_mle_detach_hb_events(dlm, mle);
++		if (!mle->inuse) {
++			__dlm_unlink_mle(dlm, mle);
++			__dlm_mle_detach_hb_events(dlm, mle);
++		}
+ 		__dlm_put_mle(mle);
+ 	}
+ }
+_

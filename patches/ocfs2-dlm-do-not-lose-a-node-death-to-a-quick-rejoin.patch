@@ -1,0 +1,126 @@
+From: Sasha Levin <sashal@kernel.org>
+Subject: ocfs2/dlm: do not lose a node death to a quick rejoin
+Date: Mon, 21 Dec 2026 08:20:41 -0500
+
+On an o2cb cluster, a task mastering a lock resource can hang in D state
+when a node it waits for dies and joins the domain again between two of
+the task's rechecks, which are up to five seconds apart.  Now that a BLOCK
+MLE whose expected master dies becomes a MASTER MLE, so can a task that
+was blocked on that master.  A later request for the same name from a
+higher-numbered node, which can be the restarted node, then hangs behind
+it, and both can stay stuck indefinitely.
+
+dlm_wait_for_lock_mastery() notices a node death only because the dead
+node is missing from the MLE's node_map but still in its vote_map.  The
+join sets the node_map bit again, so a death and a join between two
+rechecks leave both maps equal, and the waiter keeps waiting for a
+response or an assert that may never come.
+
+Record in a MASTER MLE that a node left its node_map, which a join does
+not undo, and have a waiter with no master yet restart mastery with the
+reset it already does for a node that went down.
+
+Found while reviewing a fix for a report from slockdep.
+
+Link: https://patch.msgid.link/20261221132041.1884170-2-sashal@kernel.org
+Fixes: 6714d8e86bf4 ("[PATCH] OCFS2: The Second Oracle Cluster Filesystem")
+Signed-off-by: Sasha Levin <sashal@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reviewed-by: Joseph Qi <joseph.qi@linux.alibaba.com>
+Cc: Mark Fasheh <mark@fasheh.com>
+Cc: Joel Becker <jlbec@evilplan.org>
+Cc: Heming Zhao <heming.zhao@suse.com>
+
+ fs/ocfs2/dlm/dlmcommon.h |    1 +
+ fs/ocfs2/dlm/dlmmaster.c |   35 ++++++++++++++++++++++++-----------
+ 2 files changed, 25 insertions(+), 11 deletions(-)
+
+--- a/fs/ocfs2/dlm/dlmcommon.h~ocfs2-dlm-do-not-lose-a-node-death-to-a-quick-rejoin
++++ a/fs/ocfs2/dlm/dlmcommon.h
+@@ -51,6 +51,7 @@ struct dlm_master_list_entry {
+ 	unsigned long node_map[BITS_TO_LONGS(O2NM_MAX_NODES)];
+ 	u8 master;
+ 	u8 new_master;
++	u8 node_gone;
+ 	enum dlm_mle_type type;
+ 	struct o2hb_callback_func mle_hb_up;
+ 	struct o2hb_callback_func mle_hb_down;
+--- a/fs/ocfs2/dlm/dlmmaster.c~ocfs2-dlm-do-not-lose-a-node-death-to-a-quick-rejoin
++++ a/fs/ocfs2/dlm/dlmmaster.c
+@@ -266,6 +266,7 @@ static void dlm_init_mle(struct dlm_mast
+ 	bitmap_zero(mle->response_map, O2NM_MAX_NODES);
+ 	mle->master = O2NM_MAX_NODES;
+ 	mle->new_master = O2NM_MAX_NODES;
++	mle->node_gone = 0;
+ 	mle->inuse = 0;
+ 
+ 	BUG_ON(mle->type != DLM_MLE_BLOCK &&
+@@ -361,10 +362,13 @@ static void dlm_mle_node_down(struct dlm
+ {
+ 	spin_lock(&mle->spinlock);
+ 
+-	if (!test_bit(idx, mle->node_map))
++	if (!test_bit(idx, mle->node_map)) {
+ 		mlog(0, "node %u already removed from nodemap!\n", idx);
+-	else
++	} else {
+ 		clear_bit(idx, mle->node_map);
++		if (mle->type == DLM_MLE_MASTER)
++			mle->node_gone = 1;
++	}
+ 
+ 	spin_unlock(&mle->spinlock);
+ }
+@@ -1036,7 +1040,8 @@ recheck:
+ 	spin_lock(&mle->spinlock);
+ 	m = mle->master;
+ 	map_changed = !bitmap_equal(mle->vote_map, mle->node_map,
+-				    O2NM_MAX_NODES);
++				    O2NM_MAX_NODES) ||
++		      (mle->node_gone && m == O2NM_MAX_NODES);
+ 	voting_done = bitmap_equal(mle->vote_map, mle->response_map,
+ 				   O2NM_MAX_NODES);
+ 
+@@ -1201,6 +1206,15 @@ static int dlm_bitmap_diff_iter_next(str
+ 	return bit;
+ }
+ 
++static void dlm_mle_reset_votes(struct dlm_ctxt *dlm,
++				struct dlm_master_list_entry *mle)
++{
++	bitmap_zero(mle->maybe_map, O2NM_MAX_NODES);
++	bitmap_zero(mle->response_map, O2NM_MAX_NODES);
++	bitmap_copy(mle->vote_map, mle->node_map, O2NM_MAX_NODES);
++	if (mle->type != DLM_MLE_BLOCK)
++		set_bit(dlm->node_num, mle->maybe_map);
++}
+ 
+ static int dlm_restart_lock_mastery(struct dlm_ctxt *dlm,
+ 				    struct dlm_lock_resource *res,
+@@ -1276,18 +1290,17 @@ static int dlm_restart_lock_mastery(stru
+ 
+ 			/* now blank out everything, as if we had never
+ 			 * contacted anyone */
+-			bitmap_zero(mle->maybe_map, O2NM_MAX_NODES);
+-			bitmap_zero(mle->response_map, O2NM_MAX_NODES);
+-			/* reset the vote_map to the current node_map */
+-			bitmap_copy(mle->vote_map, mle->node_map,
+-				    O2NM_MAX_NODES);
+-			/* put myself into the maybe map */
+-			if (mle->type != DLM_MLE_BLOCK)
+-				set_bit(dlm->node_num, mle->maybe_map);
++			dlm_mle_reset_votes(dlm, mle);
+ 		}
+ 		ret = -EAGAIN;
+ 		node = dlm_bitmap_diff_iter_next(&bdi, &sc);
+ 	}
++
++	if (mle->node_gone) {
++		mle->node_gone = 0;
++		dlm_mle_reset_votes(dlm, mle);
++		ret = -EAGAIN;
++	}
+ 	return ret;
+ }
+ 
+_
