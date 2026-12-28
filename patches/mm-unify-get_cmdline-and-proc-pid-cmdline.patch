@@ -1,0 +1,447 @@
+From: Chris Down <chris@chrisdown.name>
+Subject: mm: unify get_cmdline() and /proc/pid/cmdline
+Date: Sun, 20 Dec 2026 09:26:08 -0800
+
+get_cmdline() and /proc/pid/cmdline each have their own code with its own
+nuances, despite largely doing the same job.
+
+Unfortunately this has caused some divergences over the years.  For
+example, /proc dropped FOLL_FORCE in 2016 and started passing FOLL_ANON in
+2018, but get_cmdline() didn't catch up to that until recently.  The two
+have also come to disagree about tasks that overwrite their arguments, as
+setproctitle() does.
+
+In terms of archaeology, commit 21a6457a79a0 ("proc: Update get
+proc_pid_cmdline() to use mm.h helpers") made /proc call get_cmdline(),
+but get_cmdline() can only fill one buffer from the start of the
+arguments, so commit c2c0bb44620d ("proc: fix PAGE_SIZE limit of
+/proc/$PID/cmdline") gave /proc a reader of its own.
+
+Let's move /proc's get_mm_cmdline() to mm/util.c and have it copy to an
+iov_iter instead of a user buffer.  /proc/pid/cmdline itself doesn't
+change.
+
+Here is a list of get_cmdline() changes made to match it up with /proc:
+
+- Before it would treat a task as having used setproctitle() when the
+  last byte it read wasn't NUL if the arguments were shorter than the
+  buffer. Now it looks at the last byte of the arguments as /proc does.
+- Before it would append the environment to a title wherever the
+  environment was. Now it only reads on if the environment starts
+  immediately after the arguments.
+- Before it would leave the NUL out of the length it returned for a
+  title. Now it counts the NUL, as it always has for ordinary arguments.
+  Both of its callers trim trailing NULs.
+- Before it would look the mm up again in access_process_vm(), so an
+  exec in between could perhaps have it read the new mm at the old
+  addresses. Now it uses one mm throughout.
+- Before it would read the arguments once exec had set arg_end. Now it
+  waits for env_end as /proc does.
+- Before it would truncate the argument length to 32 bits, now it does
+  not.
+
+get_cmdline() also reads through a bounce page now as /proc does, and
+returns 0 if it can't allocate one. Both of its callers allocate with
+GFP_KERNEL right before they call it so that seems fine.
+
+Link: https://patch.msgid.link/e9037120674765c4b54c6bea454fb100b88442d7.1797724915.git.chris@chrisdown.name
+Signed-off-by: Chris Down <chris@chrisdown.name>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Acked-by: Mike Rapoport (Microsoft) <rppt@kernel.org>
+Cc: David Hildenbrand <david@kernel.org>
+Cc: Liam R. Howlett <liam@infradead.org>
+Cc: Vlastimil Babka <vbabka@kernel.org>
+Cc: Michal Hocko <mhocko@suse.com>
+Cc: Paul Moore <paul@paul-moore.com>
+Cc: Kees Cook <kees@kernel.org>
+Cc: Chris Mason <mason@kernel.org>
+Cc: Willy Tarreau <w@1wt.eu>
+Cc: Lorenzo Stoakes <ljs@kernel.org>
+Cc: Suren Baghdasaryan <surenb@google.com>
+
+ fs/proc/base.c     |  133 ---------------------------------
+ include/linux/mm.h |    3 
+ mm/util.c          |  173 ++++++++++++++++++++++++++++++++++---------
+ 3 files changed, 145 insertions(+), 164 deletions(-)
+
+--- a/fs/proc/base.c~mm-unify-get_cmdline-and-proc-pid-cmdline
++++ a/fs/proc/base.c
+@@ -49,6 +49,7 @@
+  */
+ 
+ #include <linux/uaccess.h>
++#include <linux/uio.h>
+ 
+ #include <linux/errno.h>
+ #include <linux/time.h>
+@@ -222,145 +223,19 @@ static int proc_root_link(struct dentry
+ 	return get_task_root(task, path);
+ }
+ 
+-/*
+- * If the user used setproctitle(), we just get the string from
+- * user space at arg_start, and limit it to a maximum of one page.
+- */
+-static ssize_t get_mm_proctitle(struct mm_struct *mm, char __user *buf,
+-				size_t count, unsigned long pos,
+-				unsigned long arg_start)
+-{
+-	char *page;
+-	int ret, got;
+-
+-	if (pos >= PAGE_SIZE)
+-		return 0;
+-
+-	page = kmalloc(PAGE_SIZE, GFP_KERNEL);
+-	if (!page)
+-		return -ENOMEM;
+-
+-	ret = 0;
+-	got = access_remote_vm(mm, arg_start, page, PAGE_SIZE, FOLL_ANON);
+-	if (got > 0) {
+-		int len = strnlen(page, got);
+-
+-		/* Include the NUL character if it was found */
+-		if (len < got)
+-			len++;
+-
+-		if (len > pos) {
+-			len -= pos;
+-			if (len > count)
+-				len = count;
+-			len -= copy_to_user(buf, page+pos, len);
+-			if (!len)
+-				len = -EFAULT;
+-			ret = len;
+-		}
+-	}
+-	kfree(page);
+-	return ret;
+-}
+-
+-static ssize_t get_mm_cmdline(struct mm_struct *mm, char __user *buf,
+-			      size_t count, loff_t *ppos)
+-{
+-	unsigned long arg_start, arg_end, env_start, env_end;
+-	unsigned long pos, len;
+-	char *page, c;
+-
+-	/* Check if process spawned far enough to have cmdline. */
+-	if (!mm->env_end)
+-		return 0;
+-
+-	spin_lock(&mm->arg_lock);
+-	arg_start = mm->arg_start;
+-	arg_end = mm->arg_end;
+-	env_start = mm->env_start;
+-	env_end = mm->env_end;
+-	spin_unlock(&mm->arg_lock);
+-
+-	if (arg_start >= arg_end)
+-		return 0;
+-
+-	/*
+-	 * We allow setproctitle() to overwrite the argument
+-	 * strings, and overflow past the original end. But
+-	 * only when it overflows into the environment area.
+-	 */
+-	if (env_start != arg_end || env_end < env_start)
+-		env_start = env_end = arg_end;
+-	len = env_end - arg_start;
+-
+-	/* We're not going to care if "*ppos" has high bits set */
+-	pos = *ppos;
+-	if (pos >= len)
+-		return 0;
+-	if (count > len - pos)
+-		count = len - pos;
+-	if (!count)
+-		return 0;
+-
+-	/*
+-	 * Magical special case: if the argv[] end byte is not
+-	 * zero, the user has overwritten it with setproctitle(3).
+-	 *
+-	 * Possible future enhancement: do this only once when
+-	 * pos is 0, and set a flag in the 'struct file'.
+-	 */
+-	if (access_remote_vm(mm, arg_end-1, &c, 1, FOLL_ANON) == 1 && c)
+-		return get_mm_proctitle(mm, buf, count, pos, arg_start);
+-
+-	/*
+-	 * For the non-setproctitle() case we limit things strictly
+-	 * to the [arg_start, arg_end[ range.
+-	 */
+-	pos += arg_start;
+-	if (pos < arg_start || pos >= arg_end)
+-		return 0;
+-	if (count > arg_end - pos)
+-		count = arg_end - pos;
+-
+-	page = kmalloc(PAGE_SIZE, GFP_KERNEL);
+-	if (!page)
+-		return -ENOMEM;
+-
+-	len = 0;
+-	while (count) {
+-		int got;
+-		size_t size = min_t(size_t, PAGE_SIZE, count);
+-
+-		got = access_remote_vm(mm, pos, page, size, FOLL_ANON);
+-		if (got <= 0)
+-			break;
+-		got -= copy_to_user(buf, page, got);
+-		if (unlikely(!got)) {
+-			if (!len)
+-				len = -EFAULT;
+-			break;
+-		}
+-		pos += got;
+-		buf += got;
+-		len += got;
+-		count -= got;
+-	}
+-
+-	kfree(page);
+-	return len;
+-}
+-
+ static ssize_t get_task_cmdline(struct task_struct *tsk, char __user *buf,
+ 				size_t count, loff_t *pos)
+ {
+ 	struct mm_struct *mm;
++	struct iov_iter to;
+ 	ssize_t ret;
+ 
+ 	mm = get_task_mm(tsk);
+ 	if (!mm)
+ 		return 0;
+ 
+-	ret = get_mm_cmdline(mm, buf, count, pos);
++	iov_iter_ubuf(&to, ITER_DEST, buf, count);
++	ret = get_mm_cmdline(mm, &to, *pos);
+ 	mmput(mm);
+ 	return ret;
+ }
+--- a/include/linux/mm.h~mm-unify-get_cmdline-and-proc-pid-cmdline
++++ a/include/linux/mm.h
+@@ -3661,6 +3661,9 @@ bool folio_mark_dirty_lock(struct folio
+ bool set_page_dirty(struct page *page);
+ int set_page_dirty_lock(struct page *page);
+ 
++struct iov_iter;
++ssize_t get_mm_cmdline(struct mm_struct *mm, struct iov_iter *to,
++		       unsigned long pos);
+ int get_cmdline(struct task_struct *task, char *buffer, int buflen);
+ 
+ /*
+--- a/mm/util.c~mm-unify-get_cmdline-and-proc-pid-cmdline
++++ a/mm/util.c
+@@ -28,6 +28,7 @@
+ #include <linux/page_idle.h>
+ 
+ #include <linux/uaccess.h>
++#include <linux/uio.h>
+ 
+ #include <kunit/visibility.h>
+ 
+@@ -1015,26 +1016,65 @@ error:
+ 	return -ENOMEM;
+ }
+ 
++static ssize_t get_mm_proctitle(struct mm_struct *mm, struct iov_iter *to,
++				size_t count, unsigned long pos,
++				unsigned long arg_start)
++{
++	char *page;
++	int ret, got;
++
++	if (pos >= PAGE_SIZE)
++		return 0;
++
++	page = kmalloc(PAGE_SIZE, GFP_KERNEL);
++	if (!page)
++		return -ENOMEM;
++
++	ret = 0;
++	got = access_remote_vm(mm, arg_start, page, PAGE_SIZE, FOLL_ANON);
++	if (got > 0) {
++		int len = strnlen(page, got);
++
++		if (len < got)
++			len++;
++
++		if (len > pos) {
++			len -= pos;
++			if (len > count)
++				len = count;
++			len = copy_to_iter(page + pos, len, to);
++			if (!len)
++				len = -EFAULT;
++			ret = len;
++		}
++	}
++	kfree(page);
++	return ret;
++}
++
+ /**
+- * get_cmdline() - copy the cmdline value to a buffer.
+- * @task:     the task whose cmdline value to copy.
+- * @buffer:   the buffer to copy to.
+- * @buflen:   the length of the buffer. Larger cmdline values are truncated
+- *            to this length.
++ * get_mm_cmdline() - read the command line of an mm.
++ * @mm:  the mm whose command line to read.
++ * @to:  where to copy it to.
++ * @pos: the offset in the command line to start reading at.
+  *
+- * Return: the size of the cmdline field copied. Note that the copy does
+- * not guarantee an ending NULL byte.
++ * This is what /proc/pid/cmdline shows. The caller must hold an mm_users
++ * reference on @mm, as from get_task_mm().
++ *
++ * Return: the number of bytes copied, 0 at the end of the command line,
++ * or a negative error code if nothing was copied.
+  */
+-int get_cmdline(struct task_struct *task, char *buffer, int buflen)
++ssize_t get_mm_cmdline(struct mm_struct *mm, struct iov_iter *to,
++		       unsigned long pos)
+ {
+-	int res = 0;
+-	unsigned int len;
+-	struct mm_struct *mm = get_task_mm(task);
+ 	unsigned long arg_start, arg_end, env_start, env_end;
+-	if (!mm)
+-		goto out;
+-	if (!mm->arg_end)
+-		goto out_mm;	/* Shh! No looking before we're done */
++	size_t count = iov_iter_count(to);
++	unsigned long len;
++	char *page, c;
++
++	/* Check if process spawned far enough to have cmdline. */
++	if (!mm->env_end)
++		return 0;
+ 
+ 	spin_lock(&mm->arg_lock);
+ 	arg_start = mm->arg_start;
+@@ -1043,34 +1083,97 @@ int get_cmdline(struct task_struct *task
+ 	env_end = mm->env_end;
+ 	spin_unlock(&mm->arg_lock);
+ 
+-	len = arg_end - arg_start;
++	if (arg_start >= arg_end)
++		return 0;
+ 
+-	if (len > buflen)
+-		len = buflen;
++	/*
++	 * We allow setproctitle() to overwrite the argument
++	 * strings, and overflow past the original end. But
++	 * only when it overflows into the environment area.
++	 */
++	if (env_start != arg_end || env_end < env_start)
++		env_start = env_end = arg_end;
++	len = env_end - arg_start;
+ 
+-	res = access_process_vm(task, arg_start, buffer, len, FOLL_ANON);
++	if (pos >= len)
++		return 0;
++	if (count > len - pos)
++		count = len - pos;
++	if (!count)
++		return 0;
+ 
+ 	/*
+-	 * If the nul at the end of args has been overwritten, then
+-	 * assume application is using setproctitle(3).
++	 * Magical special case: if the argv[] end byte is not
++	 * zero, the user has overwritten it with setproctitle(3).
+ 	 */
+-	if (res > 0 && buffer[res-1] != '\0' && len < buflen) {
+-		len = strnlen(buffer, res);
+-		if (len < res) {
+-			res = len;
+-		} else {
+-			len = env_end - env_start;
+-			if (len > buflen - res)
+-				len = buflen - res;
+-			res += access_process_vm(task, env_start,
+-						 buffer + res, len, FOLL_ANON);
+-			res = strnlen(buffer, res);
++	if (access_remote_vm(mm, arg_end-1, &c, 1, FOLL_ANON) == 1 && c)
++		return get_mm_proctitle(mm, to, count, pos, arg_start);
++
++	/*
++	 * For the non-setproctitle() case we limit things strictly
++	 * to the [arg_start, arg_end[ range.
++	 */
++	pos += arg_start;
++	if (pos < arg_start || pos >= arg_end)
++		return 0;
++	if (count > arg_end - pos)
++		count = arg_end - pos;
++
++	page = kmalloc(PAGE_SIZE, GFP_KERNEL);
++	if (!page)
++		return -ENOMEM;
++
++	len = 0;
++	while (count) {
++		int got;
++		size_t size = min_t(size_t, PAGE_SIZE, count);
++
++		got = access_remote_vm(mm, pos, page, size, FOLL_ANON);
++		if (got <= 0)
++			break;
++		got = copy_to_iter(page, got, to);
++		if (unlikely(!got)) {
++			if (!len)
++				len = -EFAULT;
++			break;
+ 		}
++		pos += got;
++		len += got;
++		count -= got;
+ 	}
+-out_mm:
++
++	kfree(page);
++	return len;
++}
++
++/**
++ * get_cmdline() - copy the cmdline value to a buffer.
++ * @task:     the task whose cmdline value to copy.
++ * @buffer:   the buffer to copy to.
++ * @buflen:   the length of the buffer. Larger cmdline values are truncated
++ *            to this length.
++ *
++ * This copies the start of what /proc/pid/cmdline shows for @task.
++ *
++ * Return: the size of the cmdline field copied. Note that the copy does
++ * not guarantee an ending NULL byte.
++ */
++int get_cmdline(struct task_struct *task, char *buffer, int buflen)
++{
++	struct kvec kvec = { .iov_base = buffer, .iov_len = buflen };
++	struct mm_struct *mm;
++	struct iov_iter to;
++	ssize_t res;
++
++	mm = get_task_mm(task);
++	if (!mm)
++		return 0;
++
++	iov_iter_kvec(&to, ITER_DEST, &kvec, 1, buflen);
++	res = get_mm_cmdline(mm, &to, 0);
+ 	mmput(mm);
+-out:
+-	return res;
++
++	return res > 0 ? res : 0;
+ }
+ 
+ /**
+_
