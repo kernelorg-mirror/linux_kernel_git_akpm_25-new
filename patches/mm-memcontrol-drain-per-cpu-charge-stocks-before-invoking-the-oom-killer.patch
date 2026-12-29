@@ -1,0 +1,115 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: mm/memcontrol: drain per-CPU charge stocks before invoking the OOM killer
+Date: Tue, 29 Dec 2026 12:15:00 -0800
+
+A memcg can OOM-kill a task while other CPUs have enough unused charges
+to satisfy the allocation.  Reclaim can exhaust its retries before the
+workers queued by drain_all_stock() have run.  The drain can also be
+skipped entirely if another task is draining an unrelated subtree.
+
+Robert Kolchmeyer reported premature OOM kills in small containers on
+machines with many CPUs and 64K pages.  Reducing the amount of charge
+cached on each CPU makes this less likely, but a sufficiently delayed
+drain can still cause an OOM kill.
+
+Keep the asynchronous drain during reclaim.  As Michal Hocko suggested,
+wait for outstanding drains before killing a task.  Do this in
+mem_cgroup_out_of_memory() so that the charge path and a blocking
+write to memory.max share the wait and the recheck under oom_lock.
+
+Scan the limiting subtree again under percpu_charge_mutex in case the
+first scan was skipped.  Drop the mutex before waiting for memcg_wq.
+This also waits for stock drains queued by other callers.  Give the
+workqueue a rescuer as memory allocation can now depend on it.
+
+This does not change when we count MEMCG_OOM or notify cgroup v1
+userspace.  We still avoid queueing work on remote isolated CPUs.
+
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reported-by: Robert Kolchmeyer <rkolchmeyer@google.com>
+Closes: https://lore.kernel.org/20261228175443.1531068-1-rkolchmeyer@google.com
+Suggested-by: Michal Hocko <mhocko@suse.com>
+Link: https://lore.kernel.org/azOARAprF9M7BUnp@tiehlicka
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Roman Gushchin <roman.gushchin@linux.dev>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Muchun Song <muchun.song@linux.dev>
+
+ mm/memcontrol.c |   33 +++++++++++++++++++++++++++++----
+ 1 file changed, 29 insertions(+), 4 deletions(-)
+
+--- a/mm/memcontrol.c~mm-memcontrol-drain-per-cpu-charge-stocks-before-invoking-the-oom-killer
++++ a/mm/memcontrol.c
+@@ -1978,6 +1978,8 @@ void __memcg_memory_event(struct mem_cgr
+ }
+ EXPORT_SYMBOL_GPL(__memcg_memory_event);
+ 
++static void __drain_all_stock(struct mem_cgroup *root_memcg, bool sync);
++
+ static bool mem_cgroup_out_of_memory(struct mem_cgroup *memcg, gfp_t gfp_mask,
+ 				     int order)
+ {
+@@ -1990,6 +1992,13 @@ static bool mem_cgroup_out_of_memory(str
+ 	};
+ 	bool ret = true;
+ 
++	/*
++	 * Reclaim may have finished before the remote CPUs returned
++	 * their unused charges.  Wait before taking oom_lock so the
++	 * margin check below accounts for those charges.
++	 */
++	__drain_all_stock(memcg, true);
++
+ 	if (mutex_lock_killable(&oom_lock))
+ 		return true;
+ 
+@@ -2414,13 +2423,16 @@ static bool schedule_drain_work(int cpu,
+  * Drains all per-CPU charge caches for given root_memcg resp. subtree
+  * of the hierarchy under it.
+  */
+-void drain_all_stock(struct mem_cgroup *root_memcg)
++static void __drain_all_stock(struct mem_cgroup *root_memcg, bool sync)
+ {
+ 	int cpu, curcpu;
+ 
+-	/* If someone's already draining, avoid adding running more workers. */
+-	if (!mutex_trylock(&percpu_charge_mutex))
++	/* A concurrent drain may be for an unrelated subtree. */
++	if (sync)
++		mutex_lock(&percpu_charge_mutex);
++	else if (!mutex_trylock(&percpu_charge_mutex))
+ 		return;
++
+ 	/*
+ 	 * Notify other cpus that system-wide "drain" is running
+ 	 * We do not care about races with the cpu hotplug because cpu down
+@@ -2457,6 +2469,18 @@ void drain_all_stock(struct mem_cgroup *
+ 	}
+ 	migrate_enable();
+ 	mutex_unlock(&percpu_charge_mutex);
++
++	/*
++	 * A previous pass may already have queued some of the work we
++	 * need.  The only users of memcg_wq are the two stock drains.
++	 */
++	if (sync)
++		flush_workqueue(memcg_wq);
++}
++
++void drain_all_stock(struct mem_cgroup *root_memcg)
++{
++	__drain_all_stock(root_memcg, false);
+ }
+ 
+ static int memcg_hotplug_cpu_dead(unsigned int cpu)
+@@ -6033,7 +6057,8 @@ int __init mem_cgroup_init(void)
+ 	cpuhp_setup_state_nocalls(CPUHP_MM_MEMCQ_DEAD, "mm/memctrl:dead", NULL,
+ 				  memcg_hotplug_cpu_dead);
+ 
+-	memcg_wq = alloc_workqueue("memcg", WQ_PERCPU, 0);
++	/* A memory charge can now wait for stock drains under pressure. */
++	memcg_wq = alloc_workqueue("memcg", WQ_PERCPU | WQ_MEM_RECLAIM, 0);
+ 	WARN_ON(!memcg_wq);
+ 
+ 	for_each_possible_cpu(cpu) {
+_
