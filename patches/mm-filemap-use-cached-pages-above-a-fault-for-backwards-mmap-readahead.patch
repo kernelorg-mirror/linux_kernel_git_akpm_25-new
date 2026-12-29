@@ -1,0 +1,137 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: mm/filemap: use cached pages above a fault for backwards mmap readahead
+Date: Mon, 28 Dec 2026 12:59:24 -0800
+
+Qiliang Yuan reports that reading a cold 2 GiB mapping backwards with
+MADV_HUGEPAGE took 42.23 seconds instead of 0.53 seconds after commit
+0b9c0aeba938 ("mm/filemap: count only the faulting address as a mmap hit").
+A PMD mapping can satisfy all the remaining accesses to a large folio
+without another fault.  The misses accumulate until readahead stops
+and the reader can take a major fault for each base page.
+
+With MADV_SEQUENTIAL the same walk took 52.42 seconds.  The kernel
+reads forwards into the part of the file the reader has just visited.
+Each read can bring in only one new page.
+
+On an aligned fault, look for a full readahead window in the page
+cache immediately above the fault and a hole immediately below it.
+If both are present, read a window ending at the fault.  Limit the
+search and the read to the smaller of the default readahead size and
+the file's readahead setting.  Use a local readahead state to leave
+any asynchronous readahead on the same file alone.
+
+For MADV_HUGEPAGE do this only after mmap_miss has stopped normal
+readahead.  Never use pages from the next hugepage region as evidence
+of a backwards walk.  This leaves the first window in each region
+to demand faults.  A reader touching just the last page or two of
+each region cannot keep readahead going.
+
+Pages cached by another reader can still cause unnecessary IO.  The
+page cache records which pages are present, not who used them.
+
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reported-by: Qiliang Yuan <qiliang.yuan@linux.dev>
+Closes: https://lore.kernel.org/20261109-bug-mm-mmap-readahead-descending-v2-0-abac52890a9c@linux.dev/
+Cc: Matthew Wilcox (Oracle) <willy@infradead.org>
+Cc: Jan Kara <jack@suse.cz>
+Cc: Roman Gushchin <roman.gushchin@linux.dev>
+
+ mm/filemap.c |   64 ++++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 63 insertions(+), 1 deletion(-)
+
+--- a/mm/filemap.c~mm-filemap-use-cached-pages-above-a-fault-for-backwards-mmap-readahead
++++ a/mm/filemap.c
+@@ -31,6 +31,7 @@
+ #include <linux/error-injection.h>
+ #include <linux/hash.h>
+ #include <linux/writeback.h>
++#include <linux/blk-cgroup.h>
+ #include <linux/backing-dev.h>
+ #include <linux/backing-file.h>
+ #include <linux/folio_batch.h>
+@@ -3365,6 +3366,55 @@ static int lock_folio_maybe_drop_mmap(st
+ }
+ 
+ /*
++ * If the next nr pages are already cached, reading nr pages forwards
++ * from the fault would fetch only one new page.  Try the window ending
++ * at the fault instead.  Keep both windows inside this mapping.
++ */
++static bool mmap_read_backwards(struct vm_fault *vmf, unsigned int limit,
++				struct file **fpin)
++{
++	struct vm_area_struct *vma = vmf->vma;
++	struct file *file = vma->vm_file;
++	struct address_space *mapping = file->f_mapping;
++	pgoff_t end = vmf->pgoff + 1;
++	unsigned int nr = min_t(unsigned int, limit, VM_READAHEAD_PAGES);
++	struct file_ra_state ra = {};
++	DEFINE_READAHEAD(ractl, file, &ra, mapping, 0);
++	pgoff_t miss;
++
++	if (!end || nr < 2)
++		return false;
++	nr = rounddown_pow_of_two(nr);
++	if (!IS_ALIGNED(end, nr) ||
++	    end - vma_start_pgoff(vma) < nr || vma_end_pgoff(vma) - end < nr)
++		return false;
++
++	if ((file->f_mode & FMODE_RANDOM) || blk_cgroup_congested())
++		return false;
++
++	rcu_read_lock();
++	/* A forwards reader may be about to enter a cached range. */
++	if (page_cache_prev_miss(mapping, end - 2, 1) != end - 2) {
++		rcu_read_unlock();
++		return false;
++	}
++	miss = page_cache_next_miss(mapping, end, nr);
++	rcu_read_unlock();
++	if (miss - end != nr)
++		return false;
++
++	/* No forwards readahead marker or change to a shared reader's window. */
++	ractl._index = end - nr;
++	ra.start = ractl._index;
++	ra.size = nr;
++	ra.ra_pages = READ_ONCE(file->f_ra.ra_pages);
++	ra.order = ilog2(nr);
++	*fpin = maybe_unlock_mmap_for_io(vmf, *fpin);
++	page_cache_ra_order(&ractl, &ra);
++	return true;
++}
++
++/*
+  * Synchronous readahead happens when we don't even find a page in the page
+  * cache at all.  We don't want to perform IO under the mmap sem, so if we have
+  * to drop the mmap sem we return the file that was pinned in order for us to do
+@@ -3413,6 +3463,8 @@ static struct file *do_sync_mmap_readahe
+ 			return fpin;
+ 
+ 		if (vma_test(vma, VMA_SEQ_READ_BIT)) {
++			if (mmap_read_backwards(vmf, ra->ra_pages, &fpin))
++				return fpin;
+ 			fpin = maybe_unlock_mmap_for_io(vmf, fpin);
+ 			page_cache_sync_ra(&ractl, ra->ra_pages);
+ 			return fpin;
+@@ -3429,8 +3481,18 @@ static struct file *do_sync_mmap_readahe
+ 		 * Do we miss much more than hit in this file? If so,
+ 		 * stop bothering with read-ahead. It will only hurt.
+ 		 */
+-		if (mmap_miss > MMAP_LOTSAMISS)
++		if (mmap_miss > MMAP_LOTSAMISS) {
++			/*
++			 * A PMD mapping can hide all accesses after the first
++			 * fault.  Require fresh history within this region so
++			 * one fault per large folio cannot sustain readahead.
++			 */
++			if (force_thp_readahead &&
++			    !vma_test(vma, VMA_RAND_READ_BIT) &&
++			    !IS_ALIGNED(vmf->pgoff + 1, 1UL << thp_order))
++				mmap_read_backwards(vmf, ra->ra_pages, &fpin);
+ 			return fpin;
++		}
+ 	}
+ 
+ 	if (force_thp_readahead) {
+_

@@ -1,0 +1,102 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: mm/filemap: check the faulting VMA before reading backwards
+Date: Mon, 28 Dec 2026 15:27:14 -0800
+
+With "mm/filemap: use cached pages above a fault for backwards mmap
+readahead", an isolated fault can read 128 KiB instead of 4 KiB.
+It is enough for a different mapping to have read the next 128 KiB.
+The faulting VMA need never have mapped any of those pages.
+
+This happened in all 24 comparisons on ext4 and XFS, with
+MADV_SEQUENTIAL and with MADV_HUGEPAGE after the mmap_miss cutoff.
+Using separate opens made no difference.  Both mappings use the same
+page cache.
+
+This patch also requires the pages above the fault to be mapped in
+the faulting VMA.  Check the PTEs without taking the page table lock.
+Skip backwards readahead if the check would need another page table.
+
+Fault-around can install PTEs for nearby pages and still leave the
+faulting page unmapped.  Record when this happens so we don't mistake
+those new PTEs for evidence of earlier accesses.
+
+Present PTEs are still only a hint.  Another thread can populate the
+same VMA, and a backwards reader can stop after the first page of a
+window.
+
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Qiliang Yuan <qiliang.yuan@linux.dev>
+Cc: Matthew Wilcox (Oracle) <willy@infradead.org>
+Cc: Jan Kara <jack@suse.cz>
+Cc: Roman Gushchin <roman.gushchin@linux.dev>
+
+ include/linux/mm.h |    1 +
+ mm/filemap.c       |   32 +++++++++++++++++++++++++++++++-
+ 2 files changed, 32 insertions(+), 1 deletion(-)
+
+--- a/include/linux/mm.h~mm-filemap-use-cached-pages-above-a-fault-for-backwards-mmap-readahead-fix
++++ a/include/linux/mm.h
+@@ -745,6 +745,7 @@ struct vm_fault {
+ 	};
+ 	enum fault_flag flags;		/* FAULT_FLAG_xxx flags
+ 					 * XXX: should really be 'const' */
++	bool prefaulted;		/* Fault-around mapped only other pages */
+ 	pmd_t *pmd;			/* Pointer to pmd entry matching
+ 					 * the 'address' */
+ 	pud_t *pud;			/* Pointer to pud entry matching
+--- a/mm/filemap.c~mm-filemap-use-cached-pages-above-a-fault-for-backwards-mmap-readahead-fix
++++ a/mm/filemap.c
+@@ -3366,6 +3366,34 @@ static int lock_folio_maybe_drop_mmap(st
+ }
+ 
+ /*
++ * Check the faulting VMA.  Another mapping can fill the page cache
++ * without this one having accessed any of the pages.  Don't count PTEs
++ * installed by fault-around while handling this very fault.
++ */
++static bool mmap_window_mapped(struct vm_fault *vmf, unsigned int nr)
++{
++	unsigned int i;
++	pte_t *ptep;
++
++	/* Stay in the page table covering the fault. */
++	if (vmf->prefaulted || !vmf->pmd ||
++	    pte_index(vmf->address) + nr >= PTRS_PER_PTE)
++		return false;
++
++	/* This is only a hint.  The PTEs need not remain stable. */
++	ptep = pte_offset_map(vmf->pmd, vmf->address + PAGE_SIZE);
++	if (!ptep)
++		return false;
++
++	for (i = 0; i < nr; i++) {
++		if (!pte_present(ptep_get_lockless(ptep + i)))
++			break;
++	}
++	pte_unmap(ptep);
++	return i == nr;
++}
++
++/*
+  * If the next nr pages are already cached, reading nr pages forwards
+  * from the fault would fetch only one new page.  Try the window ending
+  * at the fault instead.  Keep both windows inside this mapping.
+@@ -3400,7 +3428,7 @@ static bool mmap_read_backwards(struct v
+ 	}
+ 	miss = page_cache_next_miss(mapping, end, nr);
+ 	rcu_read_unlock();
+-	if (miss - end != nr)
++	if (miss - end != nr || !mmap_window_mapped(vmf, nr))
+ 		return false;
+ 
+ 	/* No forwards readahead marker or change to a shared reader's window. */
+@@ -4122,6 +4150,8 @@ vm_fault_t filemap_map_pages(struct vm_f
+ 	} while ((folio = next_uptodate_folio(&xas, mapping, end_pgoff)) != NULL);
+ 	add_mm_counter(vma->vm_mm, folio_type, rss);
+ 	pte_unmap_unlock(vmf->pte, vmf->ptl);
++	if (!ret && rss)
++		vmf->prefaulted = true;
+ 	trace_mm_filemap_map_pages(mapping, start_pgoff, end_pgoff);
+ out:
+ 	rcu_read_unlock();
+_
