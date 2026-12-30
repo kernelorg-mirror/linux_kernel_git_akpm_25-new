@@ -9,28 +9,88 @@ A PMD mapping can satisfy all the remaining accesses to a large folio
 without another fault.  The misses accumulate until readahead stops
 and the reader can take a major fault for each base page.
 
-With MADV_SEQUENTIAL the same walk took 52.42 seconds.  The kernel
-reads forwards into the part of the file the reader has just visited.
-Each read can bring in only one new page.
+MADV_SEQUENTIAL has a longstanding problem with the same walk.  It
+took 52.42 seconds in Qiliang's test.  Readahead goes forwards into
+the part of the file the reader has just visited, bringing in as
+little as one new page per fault.
 
-On an aligned fault, look for a full readahead window in the page
-cache immediately above the fault and a hole immediately below it.
-If both are present, read a window ending at the fault.  Limit the
-search and the read to the smaller of the default readahead size and
-the file's readahead setting.  Use a local readahead state to leave
-any asynchronous readahead on the same file alone.
+If the fault is on the last page of an aligned window, look for a
+hole in the page cache immediately below the fault and a full window
+of cached pages immediately above it.  This is the pattern a backwards
+walk leaves behind.  Read the window ending at the fault.  Keep both
+windows within the VMA and limit their size to the smaller of the
+file's readahead setting and VM_READAHEAD_PAGES.  Use local readahead
+state to leave the file's asynchronous readahead window alone.
 
-For MADV_HUGEPAGE do this only after mmap_miss has stopped normal
-readahead.  Never use pages from the next hugepage region as evidence
-of a backwards walk.  This leaves the first window in each region
-to demand faults.  A reader touching just the last page or two of
-each region cannot keep readahead going.
+For MADV_HUGEPAGE, try this only after mmap_miss has stopped normal
+readahead.  Require the cached window to be in the same hugepage
+region as the fault.  Otherwise a sparse reader touching the last
+page of each hugepage could keep readahead going indefinitely.
 
-Pages cached by another reader can still cause unnecessary IO.  The
-page cache records which pages are present, not who used them.
+The page cache is shared.  Another reader can leave exactly the same
+pattern, even if it opened the file separately and has since unmapped
+it.  An isolated fault just below such a cached range can then read
+128 KiB instead of 4 KiB.  Repeated accesses to the edges of cached
+ranges could waste I/O and displace useful pages from the cache.
+
+Cold backwards walks of a 2 GiB file on ext4 and XFS were 7-9 times
+faster with MADV_HUGEPAGE and 17-18 times faster with MADV_SEQUENTIAL.
+The full walks read the same number of bytes as before.
 
 Reported-by: Qiliang Yuan <qiliang.yuan@linux.dev>
 Closes: https://lore.kernel.org/20261109-bug-mm-mmap-readahead-descending-v2-0-abac52890a9c@linux.dev/
 Cc: Matthew Wilcox (Oracle) <willy@infradead.org>
 Cc: Jan Kara <jack@suse.cz>
 Cc: Roman Gushchin <roman.gushchin@linux.dev>
+---
+Testing
+
+Compared the unpatched kernel with this patch alone in x86-64 guests
+with four CPUs, 8 GiB of RAM, two NUMA nodes and 4 KiB pages.  The
+guests used identical kernel configs.  ext4 was on the guest root
+device and XFS on a loop device backed by a file on ext4.
+
+Each run read a 2 GiB file backwards one page at a time, starting
+with a cold page cache and 128 KiB device readahead.  Medians of
+three runs per kernel and filesystem:
+
+                           Seconds             Major faults
+                        Before    After       Before    After
+  ext4 MADV_HUGEPAGE    63.770    7.280       473188    43528
+  XFS  MADV_HUGEPAGE    69.720    9.389       473188    43528
+  ext4 MADV_SEQUENTIAL  69.970    3.875       524288    16415
+  XFS  MADV_SEQUENTIAL  87.656    5.224       524288    16415
+
+With MADV_HUGEPAGE, both kernels issued the same initial 100 reads
+of 1024 pages each.  After the cutoff, the patched kernel issued
+32-page synchronous reads.  With device readahead disabled, major
+fault counts matched and elapsed times were nearly identical.  The
+speedup persisted with 8 MiB device readahead.
+
+Reading one page every 128 KiB backwards read 257.8 MiB on both
+kernels and both filesystems.  Reading two adjacent pages at each
+step read 315.5 MiB on both.  A walk reading 33 pages at each 32-page
+step overlapped by one page and stopped 31 pages short of the start
+of the file.  The patched kernel read an extra 124 KiB in all six
+comparisons, consistent with reading the rest of the final window.
+
+To test a wrong guess, a second mapping used MADV_RANDOM to read
+the 32 pages above an uncached target, then unmapped them.  The
+first mapping faulted on the target alone.  The change in read_bytes
+in /proc/self/io covered only that fault, excluding preparation and
+the faults used to reach the MADV_HUGEPAGE cutoff.
+
+In all 24 comparisons both kernels took one major fault.  Bytes read
+rose from 4096 to 131072.  This covered both filesystems,
+both advice modes and both shared and separately opened descriptors,
+with three trials per combination.  The trace showed a single
+32-page read ending at the fault.  These trials measured excess I/O,
+not how often this pattern occurs in applications.
+
+Reverse reads of a 512 MiB file with nonzero per-page test data
+had no mismatches with MADV_HUGEPAGE, MADV_SEQUENTIAL or MADV_RANDOM.
+With a 64 MiB memory cgroup, workingset_refault_file increased on
+every trial and the data checks passed.  Under verified block cgroup
+congestion, each of the last four of five cold trials per kernel
+recorded 49149 major faults and 201314304 bytes read.  No kernel
+warnings or filesystem errors were observed.
