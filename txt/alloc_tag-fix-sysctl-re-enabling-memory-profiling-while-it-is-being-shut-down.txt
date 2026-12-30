@@ -1,0 +1,67 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: alloc_tag: fix sysctl re-enabling memory profiling while it is being shut down
+Date: Mon, 28 Dec 2026 18:45:00 -0800
+
+If root writes 1 to /proc/sys/vm/mem_profiling while a failing module
+load is shutting memory allocation profiling down, profiling can end up
+enabled after the shutdown.  It then stays enabled until reboot, because
+every later write to the sysctl fails with -EINVAL.
+
+Modules which are loaded after that keep their allocation tags in module
+memory instead of the module tag area.  An allocation which outlives
+such a module is then freed through a tag in freed memory:
+alloc_tag_sub() reads tag->counters there and writes through it.
+
+Such shutdowns are rare.  reserve_module_tags() does one when a module's
+tags cannot be indexed or when memory for them cannot be allocated.
+
+proc_mem_profiling_handler() tests mem_profiling_support and then
+changes the key.  shutdown_mem_profiling() disables the key and then
+clears mem_profiling_support.  Nothing keeps the two apart:
+
+  CPU0 (module load)                 CPU1 (sysctl write)
+  shutdown_mem_profiling()           proc_mem_profiling_handler()
+                                       if (!mem_profiling_support)
+                                         [still true]
+    static_branch_disable()
+      key->enabled = 0
+      jump_label_update()            proc_do_static_key()
+                                       static_key_enable()
+                                         [waits for jump_label_mutex]
+                                         jump_label_update()
+    mem_profiling_support = false
+
+Sashiko reported this in August [1].
+
+Add a mutex and hold it over both functions.  A write to the sysctl now
+either finishes before the shutdown starts, or it starts after the
+shutdown and fails with -EINVAL.
+
+static_branch_disable() already takes mutexes, so every caller of
+shutdown_mem_profiling() can sleep.  The module loader calls it with
+codetag_lock and the codetag mod_lock held, and the sysctl handler takes
+neither.  The mutex is also held across remove_proc_entry(), which waits
+for readers of /proc/allocinfo.  They do not take it.
+
+Link: https://lore.kernel.org/20260813095754.5B1871F000E9@smtp.kernel.org [1]
+Fixes: 9e8a0bbb128e ("alloc_tag: prevent enabling memory profiling if it was shut down")
+Cc: Hao Ge <hao.ge@linux.dev>
+Cc: Suren Baghdasaryan <surenb@google.com>
+---
+Found by reading the code.  The race has not been reproduced.  Not built
+and not run.  It applies to mm-new 1d13ac152161.
+
+The Fixes: target has no stable Cc and none is added here.
+
+FOR THE TESTING CHAT
+
+To reach the window, a test patch can add a delay to
+shutdown_mem_profiling() after static_branch_disable() and make
+reserve_module_tags() fail for a test module.  Write 1 to
+/proc/sys/vm/mem_profiling during the delay.
+
+Unpatched kernel: after the failed load the sysctl reads 1, and writing
+0 fails with EINVAL.  Patched kernel: the write waits for the shutdown
+and fails with EINVAL, and the sysctl reads 0.  Control: the same
+failing load with no writer, which must leave the sysctl at 0 on both
+kernels.  Flag any lockdep report.
