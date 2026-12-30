@@ -2,70 +2,70 @@ From: Andrew Morton <akpm@linux-foundation.org>
 Subject: mm/memcontrol: reduce premature OOM kills on 64K-page kernels with many CPUs
 Date: Mon, 28 Dec 2026 13:25:00 -0800
 
-Small containers on 64K-page machines with many CPUs are OOM-killed while
-using little more than half of their memory.max.  Robert Kolchmeyer
-reports that after moving 72 to 352 CPU arm64 nodes from 6.12 to 6.18, a
-container with memory.max=50M was killed on 96% of the nodes within 24
-hours while using about 29MB.  memory.current averaged 282MB where 6.12
-showed 78MB, with memory.stat unchanged.  Anton Kuchin reports the same
-for small Kubernetes containers [1].
+Patch series "mm/memcontrol: reduce premature memcg OOM kills".
 
-try_charge_memcg() charges MEMCG_CHARGE_BATCH (64) pages and
-refill_stock() leaves the unused ones in that CPU's struct
-memcg_stock_pcp.  They are counted in memory.current but nothing uses
-them.  With 64K pages that is up to 4MB per CPU for one memcg, or 288MB
-on 72 CPUs.  Before f735eebe55f8 a CPU cached charge for one memcg, and
-the next memcg to charge on that CPU took it over.  Now each CPU has seven
-slots, so the charge left behind by a task which moved to another CPU
-stays much longer.
+After an upgrade from 6.12 to 6.18, a container with memory.max=50M was
+OOM-killed on about 96% of the nodes within 24 hours.  There had been no
+OOM kills on 6.12.  Robert Kolchmeyer reproduced the failure on a 72-CPU
+arm64 machine with 64K pages.  The container was using only about 29MB
+when it was killed.
 
-Size a slot in bytes.  MEMCG_STOCK_HIGH becomes 256KB, which is what
-4K-page kernels have always had: 16 pages with 16K pages, 4 pages with 64K
-pages.  try_charge_memcg() charges that many pages and refill_stock()
-caches no more than that.  72 CPUs can then hold 18MB for one memcg.
-Nothing changes with 4K pages.
+Much of the difference was unused charge cached on other CPUs.  It counts
+against memory.max but reclaim cannot free it.  The charging task asks the
+other CPUs to return it, but can exhaust its reclaim retries before they
+do.
 
-A 64K-page kernel now updates the page counters once for each 256KB
-charged instead of once for each 4MB, the same as a 4K-page kernel.  Page
-fault, file and TCP tests showed no measurable slowdown, but they ran in an
-emulated guest, which would only show a large one.
+Reduce the amount of unused charge a CPU can hold on large-page kernels.
+Give remote CPUs time to return their charges before invoking the OOM
+killer and avoid searching the smaller stock for charges which cannot fit.
 
-In a 32-CPU powerpc64 guest with 64K pages, the unused charge for one memcg
-dropped from 126MB to 6MB.
+On an emulated 20-CPU machine with 64K pages the unused charge fell from
+76MB to 4.75MB.  In a separate test with delayed drain work, the short
+sleep prevented OOM kills in all ten runs.  It cannot guarantee that the
+work completes in time.
 
-The test also hit a different problem, with and without this patch: since
-1aa43598c03b ("mm: remove unnecessary calls to lru_add_drain"), pages freed
-by MADV_DONTNEED can stay charged in the per-CPU lru_add batches, which led
-to OOM kills.  With MADV_COLD added to drain those, OOM kills only
-reproduced when the drain_all_stock() work was delayed.  This is the number
-of runs with an OOM kill, out of six, with memory.max=50M, 40MB in use and
-32 threads faulting in and freeing one page each:
 
-	delay		before	after
-	none		0	0
-	1ms		1	0
-	10ms		4	1
-	30ms		6	3
-	100ms		6	3
+This patch (of 3):
 
-MEMCG_CHARGE_BATCH is left alone, unlike in Waiman Long's patch [2].  It
-also sets how often memcg_rstat_updated() and memcg_vmstats_needs_flush()
-flush the stats and how calculate_high_delay() scales the memory.high
-penalty, and those should not change here.
+On a stock miss try_charge_memcg() normally reserves 64 pages for a small
+charge.  refill_stock() caches the unused part on the current CPU.  Before
+f735eebe55f8 ("memcg: multi-memcg percpu charge cache") refilling the
+stock for a different memcg displaced the cached charge.  Now each CPU has
+seven slots, so a task which migrates between CPUs can leave unused
+charges behind for much longer.
 
-Not fixed: try_charge_memcg() calls drain_all_stock() once, which only
-queues work on the other CPUs, and it can reach mem_cgroup_oom() before
-that work has run.  The kills in the "after" column are from this.  352
-CPUs can still hold 88MB for one memcg.
+With 64K pages one memcg can have 4MB cached on each CPU, or 288MB on 72
+CPUs.  Robert saw average memory.current rise from 78MB to 282MB with no
+corresponding increase in memory.stat.  Anton Kuchin reported similar
+problems with small Kubernetes containers [1].
+
+Size the initial charge and the stock limit in bytes.  Use 256KB per slot,
+with a minimum of two pages so the low watermark is nonzero.  This gives
+64 pages on 4K kernels, 16 on 16K and four on 64K.  The 72-CPU machine can
+now cache 18MB for one memcg.  A 352-CPU machine can still cache 88MB.
+
+Unlike Waiman Long's proposal [2], this patch leaves MEMCG_CHARGE_BATCH
+alone, preserving the thresholds for flushing memcg statistics.
+
+The smaller batch can delay throttling at memory.high.  For a small charge
+on a 64K kernel, memcg_enforce_high() now accounts four pages instead of
+64 on a successful batch charge.  calculate_high_delay() scales the delay
+by the accumulated page count.  A single batch contributes less and delays
+of HZ/100 jiffies or less are ignored.  In one test the first sleep
+occurred 5.4% above memory.high, up from 1.6%.
+
+Smaller batches also mean more updates to shared page counters.  Forcing
+four-page batches on a 4K x86-64 kernel slowed the fault workloads by
+about 2%.  The cost on large 64K-page machines remains unmeasured.
 
 Link: https://lore.kernel.org/427fc2b7-34d0-487e-b72c-d5182c6ac6c8@nebius.com [1]
 Link: https://lore.kernel.org/20260320204241.1613861-3-longman@redhat.com [2]
 Fixes: f735eebe55f8 ("memcg: multi-memcg percpu charge cache")
 Reported-by: Robert Kolchmeyer <rkolchmeyer@google.com>
 Closes: https://lore.kernel.org/20261228175443.1531068-1-rkolchmeyer@google.com
+Acked-by: Roman Gushchin <roman@kernel.org>
 Cc: Johannes Weiner <hannes@cmpxchg.org>
 Cc: Michal Hocko <mhocko@kernel.org>
-Cc: Roman Gushchin <roman.gushchin@linux.dev>
 Cc: Shakeel Butt <shakeel.butt@linux.dev>
 Cc: Muchun Song <muchun.song@linux.dev>
 Cc: Harry Yoo <harry@kernel.org>
@@ -74,22 +74,59 @@ Cc: Anton Kuchin <antonkuchin@nebius.com>
 Cc: Joshua Hahn <joshua.hahnjy@gmail.com>
 ---
 Testing details
-The tests used an emulated 32-CPU powerpc64 guest with 64KB base pages.
-The unused charge for one memcg was 126MB before the patch and 6MB
-afterwards (a reduction of about 95%).  The theoretical per-memcg
-maximum on this guest is 128MB before and 8MB after.
-The OOM test used memory.max=50M, with 40MB in use and 32 threads
-repeatedly faulting in and freeing one page each.  MADV_COLD was added
-to drain the LRU addition batches, to separate the charge stock problem
-from the delayed freeing of pages after MADV_DONTNEED.
-Six runs were made for each drain delay on each kernel.  The number
-of runs with at least one OOM kill was:
-        Drain delay     Unpatched       Patched
-        none            0/6             0/6
-        1ms             1/6             0/6
-        10ms            4/6             1/6
-        30ms            6/6             3/6
-        100ms           6/6             3/6
-Page fault, file and TCP performance tests showed no measurable
-slowdown in the emulated guest.  These results do not establish the
-cost of increased page counter updates on large physical machines.
+
+On emulated ppc64le with 20 CPUs, 8GB and 64K pages, the largest observed
+stock slot fell from 64 pages to four.  The difference between
+memory.current and the sum of the usage counters in memory.stat fell from
+76MB to 4.75MB with this patch alone and stayed there with the full
+series.
+
+With drain work delayed by 20ms the unpatched kernel OOM-killed the task
+in 3/3 runs.  Neither patched kernel reached memory.max.  At zero and 2ms
+delay there were no kills on the unpatched kernel either.
+
+With memory.high=512M, the first throttling sleep occurred at 1.56% over
+the limit before this patch and 5.37% over it with this patch alone and
+with the full series.
+
+An earlier emulated 32-CPU powerpc64 test with 64K pages found 126MB of
+unused charge before this patch and 6MB afterwards.  With memory.max=50M
+and 40MB in use, 32 threads each faulted in and freed one page repeatedly.
+MADV_COLD drained the LRU addition batches to separate out pages still
+charged after MADV_DONTNEED.  Runs with an OOM kill out of six:
+
+    Drain delay     Unpatched    This patch alone
+    none               0/6             0/6
+    1ms                1/6             0/6
+    10ms               4/6             1/6
+    30ms               6/6             3/6
+    100ms              6/6             3/6
+
+On the 20-CPU guests, page_counter_try_charge() calls per 25,700 faults
+rose from 408-420 to 6,427 with this patch and 6,434 with the series.  For
+loopback TCP the number of page_counter_try_charge() calls per MB
+transferred rose from 0.71 to 14.3-15.5 with this patch.  The guests
+shared a host and ran under emulation, so these counts are more useful
+than elapsed times.
+
+On 4K x86-64 this patch alone produced no instruction changes.  To measure
+the cost of smaller batches separately, a test kernel alternated the slot
+limit between 64 and four pages over four boots, with three runs per boot
+and 64 pinned CPUs.  Fault workload times in ms:
+
+    Workload                  64 pages       4 pages
+    Fault workload 1            137-141       142-144
+    Fault workload 2          1797-1826     1831-1860
+    Across 64 leaf cgroups      575-583       584-597
+
+Cgroup selftests on the 20-CPU guests, in order: unpatched, this patch
+alone, full series.  test_memcontrol passed 12, 15 and 14 of 19 tests.
+The current_peak check failed in 6/11, 1/11 and 1/11 repeated runs.  The
+min and high checks passed on both patched kernels.  The low, high_sync,
+reclaim and swap_max_peak checks failed on all three.
+
+Five test_kmem cases passed on each guest.  The /proc/kpagecgroup scan did
+not finish on any of them.  The hmm_dmirror range made the file 256GB.  On
+x86-64 with the series, KASAN and lockdep, test_kmem passed 6/6 and
+test_memcontrol passed 17/19.  The guest had no swap and the reclaim and
+swap_max_peak checks failed.
