@@ -1,6 +1,6 @@
 From: Andrew Morton <akpm@linux-foundation.org>
 Subject: mm/memcontrol: avoid OOM kills while stock drains are pending
-Date: Tue, 29 Dec 2026 23:55:42 -0800
+Date: Wed, 30 Dec 2026 02:23:49 -0800
 
 Robert Kolchmeyer reproduced an OOM kill in a container using only
 about 29MB of its 50MB limit [1].  A charging task can exhaust its reclaim
@@ -14,25 +14,24 @@ consuming a retry.  This can repeat the scan on each unsuccessful
 pass through reclaim.  Completing a work item need not free enough
 charge for this task.
 
-There is also a case where there is no work to wait for.  If a task
-is draining an unrelated memcg, drain_all_stock() can fail its
-mutex_trylock() and queue nothing for the memcg over its limit.
+Even repeated attempts to acquire percpu_charge_mutex can fail if
+other tasks are scanning the CPUs.  And a successful scan can cover
+the wrong subtree.  For example, a charge which initially failed at
+a child's limit can subsequently fail at the parent's limit.  Unused
+charges for siblings may then be enough to satisfy the charge.
 
-Remember whether the first scan was skipped.  In that case, before
-the last counted retry, scan the CPUs for the memcg which is now over
-its limit.  Do this even if percpu_charge_mutex is still held.  The
-mutex limits concurrent scans.  Each stock already has its own
-FLUSHING_CACHED_CHARGE bit which the scanners test and set atomically
-before requesting a drain.  The actual drain still runs under the
-local lock.
+Before the last counted reclaim retry, scan for the memcg which is
+now over its limit, even if an earlier scan succeeded.  Bypass
+percpu_charge_mutex for this scan.  The mutex limits concurrent
+scans.  Each stock has its own FLUSHING_CACHED_CHARGE bit which
+scanners test and set atomically before requesting a drain.  The
+drain itself still runs under the local lock.
 
-Before the last counted retry this patch waits on
-FLUSHING_CACHED_CHARGE for page stocks holding unused charge for the
-limiting memcg or its descendants.  This avoids a synchronous
-flush_work() dependency on memcg_wq, which lacks WQ_MEM_RECLAIM.
-Object stock drains are still requested but we do not wait for them.
-Wake waiters when the worker clears the bit, when a drain cannot be
-queued or when the CPU goes offline.
+Wait on FLUSHING_CACHED_CHARGE for page stocks which hold unused
+charges for this memcg or its descendants.  Request object stock
+drains as usual but do not wait for them.  Wake waiters when a
+worker clears the bit, a drain cannot be queued or a CPU goes
+offline.
 
 Check the available margin before each wait.  Share a 100ms timeout
 across all CPUs.  An unnecessary OOM kill is expensive enough to
@@ -48,15 +47,15 @@ still skipped.  A different CPU can return enough charge while the
 task waits for the selected worker, and another task can consume
 returned charge before the retry.
 
-This patch changes the charge path only.  When a blocking write lowers
-memory.max below current usage, memory_max_write() calls
-drain_all_stock() once and does not wait for the remote workers.  If
-reclaim fails, it can still call mem_cgroup_out_of_memory() and kill
-a task while other CPUs hold unused charge.
+This patch changes only the charge path.  A blocking memory.max
+writer can retry a skipped scan, but once it has scanned the CPUs
+it does not wait for the workers.  If reclaim fails it can still
+call mem_cgroup_out_of_memory() and kill a task while other CPUs
+hold unused charge.
 
 Five such writes on an emulated ppc64le kernel with 64K pages caused
-no OOM kills.  Those runs used the earlier version of the series with
-a fixed 1ms sleep in try_charge_memcg().
+no OOM kills.  Those runs used an earlier version with a fixed 1ms
+sleep in try_charge_memcg() and no retry of a skipped scan.
 
 Link: https://lore.kernel.org/20261228175443.1531068-1-rkolchmeyer@google.com [1]
 Link: https://lore.kernel.org/azOARAprF9M7BUnp@tiehlicka [2]
@@ -67,12 +66,6 @@ Cc: Johannes Weiner <hannes@cmpxchg.org>
 Cc: Roman Gushchin <roman.gushchin@linux.dev>
 Cc: Shakeel Butt <shakeel.butt@linux.dev>
 Cc: Muchun Song <muchun.song@linux.dev>
-Cc: Anton Kuchin <antonkuchin@nebius.com>
-Cc: Harry Yoo <harry@kernel.org>
-Cc: Joshua Hahn <joshua.hahnjy@gmail.com>
-Cc: Michal Hocko <mhocko@kernel.org>
-Cc: Roman Gushchin <roman@kernel.org>
-Cc: Waiman Long <longman@redhat.com>
 ---
 This version has not been built or run.
 
@@ -91,8 +84,8 @@ The 100ms timeout is a precaution against stalled workers.  The
 earlier tests did not establish an optimum timeout or exercise
 concurrent scans with this patch.
 
- mm/memcontrol.c |   85 ++++++++++++++++++++++++++++++++++++++--------
- 1 file changed, 72 insertions(+), 13 deletions(-)
+ mm/memcontrol.c |   73 ++++++++++++++++++++++++++++++++++++----------
+ 1 file changed, 58 insertions(+), 15 deletions(-)
 
 --- a/mm/memcontrol.c~mm-memcontrol-avoid-oom-kills-while-stock-drains-are-pending
 +++ a/mm/memcontrol.c
@@ -113,22 +106,27 @@ concurrent scans with this patch.
  
  	local_unlock(&memcg_stock.lock);
  }
-@@ -2414,13 +2415,10 @@ static bool schedule_drain_work(int cpu,
-  * Drains all per-CPU charge caches for given root_memcg resp. subtree
-  * of the hierarchy under it.
-  */
--void drain_all_stock(struct mem_cgroup *root_memcg)
+@@ -2410,18 +2411,10 @@ static bool schedule_drain_work(int cpu,
+ 	return true;
+ }
+ 
+-/*
+- * Drains all per-CPU charge caches for given root_memcg resp. subtree
+- * of the hierarchy under it.
+- * Returns false if bailed out due to contention.
+- */
+-bool drain_all_stock(struct mem_cgroup *root_memcg)
 +static void __drain_all_stock(struct mem_cgroup *root_memcg)
  {
  	int cpu, curcpu;
  
 -	/* If someone's already draining, avoid adding running more workers. */
 -	if (!mutex_trylock(&percpu_charge_mutex))
--		return;
+-		return false;
  	/*
  	 * Notify other cpus that system-wide "drain" is running
  	 * We do not care about races with the cpu hotplug because cpu down
-@@ -2440,8 +2438,8 @@ void drain_all_stock(struct mem_cgroup *
+@@ -2441,8 +2434,8 @@ bool drain_all_stock(struct mem_cgroup *
  			if (cpu == curcpu)
  				drain_local_memcg_stock(&memcg_st->work);
  			else if (!schedule_drain_work(cpu, &memcg_st->work))
@@ -139,46 +137,37 @@ concurrent scans with this patch.
  		}
  
  		if (!test_bit(FLUSHING_CACHED_CHARGE, &obj_st->flags) &&
-@@ -2456,7 +2454,61 @@ void drain_all_stock(struct mem_cgroup *
+@@ -2457,11 +2450,53 @@ bool drain_all_stock(struct mem_cgroup *
  		}
  	}
  	migrate_enable();
+-	mutex_unlock(&percpu_charge_mutex);
 +}
-+
-+static bool try_drain_all_stock(struct mem_cgroup *root_memcg)
+ 
++/* Return false if another caller is already scanning the CPUs. */
++bool drain_all_stock(struct mem_cgroup *root_memcg)
 +{
 +	if (!mutex_trylock(&percpu_charge_mutex))
 +		return false;
 +
 +	__drain_all_stock(root_memcg);
- 	mutex_unlock(&percpu_charge_mutex);
-+	return true;
-+}
-+
-+void drain_all_stock(struct mem_cgroup *root_memcg)
-+{
-+	try_drain_all_stock(root_memcg);
-+}
-+
-+/*
-+ * Reclaim can exhaust its retries before remote CPUs return their unused
-+ * charges.  Give all pending drains one shared deadline.  A worker may
-+ * itself be waiting for memory, so we cannot wait indefinitely.
-+ */
-+static void wait_for_stock_drain(struct mem_cgroup *memcg, unsigned int nr_pages,
-+				 bool drain_skipped)
++	mutex_unlock(&percpu_charge_mutex);
+ 	return true;
+ }
+ 
++static void wait_for_stock_drain(struct mem_cgroup *memcg, unsigned int nr_pages)
 +{
 +	unsigned long deadline;
 +	int cpu;
 +
 +	/*
-+	 * The concurrent scan may have been for an unrelated memcg.
-+	 * Don't wait for its mutex.  The per-CPU test_and_set_bit()
-+	 * already prevents duplicate drain requests for the same stock.
++	 * Earlier scans may have lost the trylock or covered only a child
++	 * of the memcg now over its limit.  Scan even if another scan is
++	 * in progress.  Each stock has its own bit to exclude other drainers.
 +	 */
-+	if (drain_skipped)
-+		__drain_all_stock(memcg);
++	__drain_all_stock(memcg);
 +
++	/* Give all pending page stock drains a single timeout. */
 +	deadline = jiffies + msecs_to_jiffies(100);
 +	for_each_online_cpu(cpu) {
 +		struct memcg_stock_pcp *stock = &per_cpu(memcg_stock, cpu);
@@ -198,10 +187,12 @@ concurrent scans with this patch.
 +					TASK_KILLABLE, deadline - now))
 +			break;
 +	}
- }
- 
++}
++
  static int memcg_hotplug_cpu_dead(unsigned int cpu)
-@@ -2474,7 +2526,7 @@ static int memcg_hotplug_cpu_dead(unsign
+ {
+ 	struct memcg_stock_pcp *memcg_st = &per_cpu(memcg_stock, cpu);
+@@ -2477,7 +2512,7 @@ static int memcg_hotplug_cpu_dead(unsign
  	 * clear the flags here to make these stocks drainable again once
  	 * the CPU comes back online.
  	 */
@@ -210,29 +201,7 @@ concurrent scans with this patch.
  	clear_bit(FLUSHING_CACHED_CHARGE, &obj_st->flags);
  
  	return 0;
-@@ -2834,7 +2886,7 @@ static int try_charge_memcg(struct mem_c
- 	unsigned long nr_reclaimed;
- 	bool passed_oom = false;
- 	unsigned int reclaim_options;
--	bool drained = false;
-+	bool drain_attempted = false, drain_skipped = false;
- 	bool raised_max_event = false;
- 	unsigned long pflags;
- 	bool allow_spinning = gfpflags_allow_spinning(gfp_mask);
-@@ -2911,9 +2963,9 @@ retry:
- 	if (mem_cgroup_margin(mem_over_limit) >= nr_pages)
- 		goto retry;
- 
--	if (!drained) {
--		drain_all_stock(mem_over_limit);
--		drained = true;
-+	if (!drain_attempted) {
-+		drain_skipped = !try_drain_all_stock(mem_over_limit);
-+		drain_attempted = true;
- 		goto retry;
- 	}
- 
-@@ -2931,8 +2983,15 @@ retry:
+@@ -2933,8 +2968,16 @@ retry:
  	if (nr_reclaimed && nr_pages <= (1 << PAGE_ALLOC_COSTLY_ORDER))
  		goto retry;
  
@@ -241,9 +210,10 @@ concurrent scans with this patch.
 +		/* Wait only once, and only if this charge can invoke OOM. */
 +		if (!nr_retries && !passed_oom &&
 +		    nr_pages <= (1 << PAGE_ALLOC_COSTLY_ORDER) &&
-+		    !(gfp_mask & __GFP_RETRY_MAYFAIL))
-+			wait_for_stock_drain(mem_over_limit, nr_pages,
-+					     drain_skipped);
++		    !(gfp_mask & __GFP_RETRY_MAYFAIL)) {
++			wait_for_stock_drain(mem_over_limit, nr_pages);
++			drained = true;
++		}
  		goto retry;
 +	}
  

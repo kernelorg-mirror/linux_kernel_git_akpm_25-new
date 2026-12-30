@@ -1,6 +1,6 @@
 From: Andrew Morton <akpm@linux-foundation.org>
 Subject: mm/memcontrol: avoid OOM kills while stock drains are pending
-Date: Tue, 29 Dec 2026 23:55:42 -0800
+Date: Wed, 30 Dec 2026 02:23:49 -0800
 
 Robert Kolchmeyer reproduced an OOM kill in a container using only
 about 29MB of its 50MB limit [1].  A charging task can exhaust its reclaim
@@ -14,25 +14,24 @@ consuming a retry.  This can repeat the scan on each unsuccessful
 pass through reclaim.  Completing a work item need not free enough
 charge for this task.
 
-There is also a case where there is no work to wait for.  If a task
-is draining an unrelated memcg, drain_all_stock() can fail its
-mutex_trylock() and queue nothing for the memcg over its limit.
+Even repeated attempts to acquire percpu_charge_mutex can fail if
+other tasks are scanning the CPUs.  And a successful scan can cover
+the wrong subtree.  For example, a charge which initially failed at
+a child's limit can subsequently fail at the parent's limit.  Unused
+charges for siblings may then be enough to satisfy the charge.
 
-Remember whether the first scan was skipped.  In that case, before
-the last counted retry, scan the CPUs for the memcg which is now over
-its limit.  Do this even if percpu_charge_mutex is still held.  The
-mutex limits concurrent scans.  Each stock already has its own
-FLUSHING_CACHED_CHARGE bit which the scanners test and set atomically
-before requesting a drain.  The actual drain still runs under the
-local lock.
+Before the last counted reclaim retry, scan for the memcg which is
+now over its limit, even if an earlier scan succeeded.  Bypass
+percpu_charge_mutex for this scan.  The mutex limits concurrent
+scans.  Each stock has its own FLUSHING_CACHED_CHARGE bit which
+scanners test and set atomically before requesting a drain.  The
+drain itself still runs under the local lock.
 
-Before the last counted retry this patch waits on
-FLUSHING_CACHED_CHARGE for page stocks holding unused charge for the
-limiting memcg or its descendants.  This avoids a synchronous
-flush_work() dependency on memcg_wq, which lacks WQ_MEM_RECLAIM.
-Object stock drains are still requested but we do not wait for them.
-Wake waiters when the worker clears the bit, when a drain cannot be
-queued or when the CPU goes offline.
+Wait on FLUSHING_CACHED_CHARGE for page stocks which hold unused
+charges for this memcg or its descendants.  Request object stock
+drains as usual but do not wait for them.  Wake waiters when a
+worker clears the bit, a drain cannot be queued or a CPU goes
+offline.
 
 Check the available margin before each wait.  Share a 100ms timeout
 across all CPUs.  An unnecessary OOM kill is expensive enough to
@@ -48,15 +47,15 @@ still skipped.  A different CPU can return enough charge while the
 task waits for the selected worker, and another task can consume
 returned charge before the retry.
 
-This patch changes the charge path only.  When a blocking write lowers
-memory.max below current usage, memory_max_write() calls
-drain_all_stock() once and does not wait for the remote workers.  If
-reclaim fails, it can still call mem_cgroup_out_of_memory() and kill
-a task while other CPUs hold unused charge.
+This patch changes only the charge path.  A blocking memory.max
+writer can retry a skipped scan, but once it has scanned the CPUs
+it does not wait for the workers.  If reclaim fails it can still
+call mem_cgroup_out_of_memory() and kill a task while other CPUs
+hold unused charge.
 
 Five such writes on an emulated ppc64le kernel with 64K pages caused
-no OOM kills.  Those runs used the earlier version of the series with
-a fixed 1ms sleep in try_charge_memcg().
+no OOM kills.  Those runs used an earlier version with a fixed 1ms
+sleep in try_charge_memcg() and no retry of a skipped scan.
 
 Link: https://lore.kernel.org/20261228175443.1531068-1-rkolchmeyer@google.com [1]
 Link: https://lore.kernel.org/azOARAprF9M7BUnp@tiehlicka [2]
@@ -66,12 +65,6 @@ Cc: Johannes Weiner <hannes@cmpxchg.org>
 Cc: Roman Gushchin <roman.gushchin@linux.dev>
 Cc: Shakeel Butt <shakeel.butt@linux.dev>
 Cc: Muchun Song <muchun.song@linux.dev>
-Cc: Anton Kuchin <antonkuchin@nebius.com>
-Cc: Harry Yoo <harry@kernel.org>
-Cc: Joshua Hahn <joshua.hahnjy@gmail.com>
-Cc: Michal Hocko <mhocko@kernel.org>
-Cc: Roman Gushchin <roman@kernel.org>
-Cc: Waiman Long <longman@redhat.com>
 ---
 This version has not been built or run.
 

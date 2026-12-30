@@ -1,6 +1,6 @@
 From: Andrew Morton <akpm@linux-foundation.org>
 Subject: mm/memcontrol: reduce premature OOM kills on 64K-page kernels with many CPUs
-Date: Mon, 28 Dec 2026 13:25:00 -0800
+Date: Wed, 30 Dec 2026 02:23:49 -0800
 
 Patch series "mm/memcontrol: reduce premature memcg OOM kills".
 
@@ -16,15 +16,20 @@ against memory.max but reclaim cannot free it.  The charging task asks the
 other CPUs to return it, but can exhaust its reclaim retries before they
 do.
 
-Reduce the amount of unused charge a CPU can hold on large-page kernels.
-If another drain prevented the charging task from scanning the CPUs,
-give it one more chance to start the drains before invoking the OOM
-killer.  Wait for outstanding page stock drains which can help this
-memcg, with a single 100ms timeout.  Skip stock lookups for charges
-which cannot fit in a slot.
+Limit the stock to 256KB per CPU per memcg on machines with 64K
+pages.  On an emulated 20-CPU machine this alone cut the unused charge
+from 76MB to 4.75MB.  Delaying the drain workers could still provoke
+OOM kills with the smaller stock.
 
-On an emulated 20-CPU machine with 64K pages, reducing the stock size
-alone cut the unused charge from 76MB to 4.75MB.
+Michal Hocko's changes [4] [5] give memcg_wq a rescuer and let callers
+retry a drain if another task was scanning the CPUs.  A successful
+scan can leave work pending.  Also, the charge can hit a different
+limit on a later attempt.
+
+Before the last counted reclaim retry, scan again for the memcg now
+over its limit and wait for relevant page stock drains.  All CPUs
+share a 100ms timeout.  The limit writers can retry a skipped scan
+but do not wait for drain workers.
 
 Do we still need percpu_charge_mutex?
 
@@ -35,21 +40,18 @@ prevent duplicate requests and a local lock to protect its contents.
 
 We could drop the mutex and let every caller scan.  A drain for one
 memcg would then no longer suppress a drain for an unrelated memcg.
-We could also dispense with remembering whether the first scan ran
-and making up for a missed scan just before OOM.
 
 The cost is that if 352 CPUs hit the same limit together, all 352
 could walk all 352 CPUs.  The per-CPU bits would suppress duplicate
 work requests but would do nothing to prevent the repeated scans.
 
-This series keeps the trylock for the initial scan and bypasses it
-only if that scan was skipped and the charge is about to run out of
-retries.  Before dropping the mutex altogether it would be useful to
-measure the cost of concurrent scans both when many tasks hit one
-limit and when they hit limits in separate memcgs.
+Keep the trylock for ordinary scans and bypass it for the final scan
+in the charge path.  Before dropping the mutex altogether it would
+be useful to measure the cost of concurrent scans both when many
+tasks hit one limit and when they hit limits in separate memcgs.
 
 
-This patch (of 3):
+This patch (of 4):
 
 On a stock miss try_charge_memcg() normally reserves 64 pages for a small
 charge.  refill_stock() caches the unused part on the current CPU.  Before
@@ -68,9 +70,17 @@ with a minimum of two pages so the low watermark is nonzero.  This gives
 64 pages on 4K kernels, 16 on 16K and four on 64K.  The 72-CPU machine can
 now cache 18MB for one memcg.  A 352-CPU machine can still cache 88MB.
 
-Waiman Long proposed reducing MEMCG_CHARGE_BATCH as the page size
-increases [3].  This patch leaves MEMCG_CHARGE_BATCH alone, preserving
-the thresholds for flushing memcg statistics.
+Waiman Long [3] and Michal Hocko [6] proposed reducing
+MEMCG_CHARGE_BATCH as the page size increases.  Leave it unchanged
+so that the thresholds for flushing memcg statistics, the divisor in
+calculate_high_delay() and the reclaim batch used by
+bpf_proactive_reclaim() stay the same.
+
+Reject requests larger than MEMCG_STOCK_HIGH in consume_stock()
+before trying the local lock and searching up to seven slots.  Such
+requests cannot be satisfied from the stock.  This saves a lookup
+for charges of 5 to 64 pages on 64K kernels and 17 to 64 pages on
+16K kernels.  The cutoff is unchanged on 4K kernels.
 
 The smaller batch can delay throttling at memory.high.  For a small charge
 on a 64K kernel, memcg_enforce_high() now accounts four pages instead of
@@ -86,10 +96,14 @@ about 2%.  The cost on large 64K-page machines remains unmeasured.
 Link: https://lore.kernel.org/20261228175443.1531068-1-rkolchmeyer@google.com [1]
 Link: https://lore.kernel.org/427fc2b7-34d0-487e-b72c-d5182c6ac6c8@nebius.com [2]
 Link: https://lore.kernel.org/20260320204241.1613861-3-longman@redhat.com [3]
+Link: https://lore.kernel.org/20261230095927.237372-2-mhocko@kernel.org [4]
+Link: https://lore.kernel.org/20261230095927.237372-3-mhocko@kernel.org [5]
+Link: https://lore.kernel.org/20261230095927.237372-1-mhocko@kernel.org [6]
+Link: https://lore.kernel.org/7ia4zetnrep7.fsf@castle.c.googlers.com [7]
 Fixes: f735eebe55f8 ("memcg: multi-memcg percpu charge cache")
 Reported-by: Robert Kolchmeyer <rkolchmeyer@google.com>
 Closes: https://lore.kernel.org/20261228175443.1531068-1-rkolchmeyer@google.com
-Acked-by: Roman Gushchin <roman@kernel.org>
+Cc: Roman Gushchin <roman@kernel.org>
 Cc: Johannes Weiner <hannes@cmpxchg.org>
 Cc: Michal Hocko <mhocko@kernel.org>
 Cc: Shakeel Butt <shakeel.butt@linux.dev>
@@ -98,14 +112,17 @@ Cc: Harry Yoo <harry@kernel.org>
 Cc: Waiman Long <longman@redhat.com>
 Cc: Anton Kuchin <antonkuchin@nebius.com>
 Cc: Joshua Hahn <joshua.hahnjy@gmail.com>
-Cc: Michal Hocko <mhocko@suse.com>
-Cc: Roman Gushchin <roman.gushchin@linux.dev>
 ---
+Roman Gushchin acked the stock size change [7] before the
+consume_stock() change was folded in.
+
 Testing details
 
-The results for this patch alone still apply.  All results below for
-the full series used the earlier 1ms sleep.  They do not cover the
-final scan or the wait for pending drains.
+These results predate the four-patch series.  "This patch alone"
+below means the stock size change without the lookup change.  "Full
+series" refers to the earlier version with a fixed 1ms sleep and the
+lookup change.  Neither included the workqueue flag, drain retry or
+wait changes.
 
 On emulated ppc64le with 20 CPUs, 8GB and 64K pages, the largest observed
 stock slot fell from 64 pages to four.  The difference between
@@ -162,3 +179,8 @@ not finish on any of them.  The hmm_dmirror range made the file 256GB.  On
 x86-64 with the series, KASAN and lockdep, test_kmem passed 6/6 and
 test_memcontrol passed 17/19.  The guest had no swap and the reclaim and
 swap_max_peak checks failed.
+
+With the stock limit set to four pages on x86-64, four-page charges
+still tried the stock.  All 100 five-page charges bypassed it.  Each
+raised memory.current by five pages and the corresponding uncharge
+restored the original value.  No timing comparison was made.

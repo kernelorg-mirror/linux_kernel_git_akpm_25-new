@@ -1,0 +1,118 @@
+From: Michal Hocko <mhocko@suse.com>
+Subject: memcg: do not skip draining completely on contention
+Date: Wed, 30 Dec 2026 10:59:27 +0100
+
+Since commit 6d3d6aa22af3 ("mm: memcontrol: remove synchronous stock
+draining code"), drain_all_stock() returns early if another caller
+is already scanning the CPUs.  That caller may be draining an
+unrelated memcg.
+
+try_charge_memcg() treats the skipped scan as a completed one.
+Reclaim can then run repeatedly and the OOM killer can be invoked
+while other CPUs still hold unused charges for this memcg.
+
+Return false if the trylock failed.  Only set drained and retry
+immediately if the scan ran.  Otherwise let the caller proceed with
+normal reclaim and retry accounting so it can try the drain again
+on a later pass.  Do the same for writes to memory.high, memory.max
+and the cgroup v1 limits.
+
+Link: https://lore.kernel.org/20261230095927.237372-3-mhocko@kernel.org
+Fixes: 6d3d6aa22af3 ("mm: memcontrol: remove synchronous stock draining code")
+Signed-off-by: Michal Hocko <mhocko@suse.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Reported-by: Andrew Morton <akpm@linux-foundation.org>
+Cc: Robert Kolchmeyer <rkolchmeyer@google.com>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Roman Gushchin <roman.gushchin@linux.dev>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Muchun Song <muchun.song@linux.dev>
+
+ mm/memcontrol-v1.c |    3 +--
+ mm/memcontrol-v1.h |    2 +-
+ mm/memcontrol.c    |   16 ++++++++--------
+ 3 files changed, 10 insertions(+), 11 deletions(-)
+
+--- a/mm/memcontrol.c~memcg-do-not-skip-draining-completely-on-contention
++++ a/mm/memcontrol.c
+@@ -2413,14 +2413,15 @@ static bool schedule_drain_work(int cpu,
+ /*
+  * Drains all per-CPU charge caches for given root_memcg resp. subtree
+  * of the hierarchy under it.
++ * Returns false if bailed out due to contention.
+  */
+-void drain_all_stock(struct mem_cgroup *root_memcg)
++bool drain_all_stock(struct mem_cgroup *root_memcg)
+ {
+ 	int cpu, curcpu;
+ 
+ 	/* If someone's already draining, avoid adding running more workers. */
+ 	if (!mutex_trylock(&percpu_charge_mutex))
+-		return;
++		return false;
+ 	/*
+ 	 * Notify other cpus that system-wide "drain" is running
+ 	 * We do not care about races with the cpu hotplug because cpu down
+@@ -2457,6 +2458,8 @@ void drain_all_stock(struct mem_cgroup *
+ 	}
+ 	migrate_enable();
+ 	mutex_unlock(&percpu_charge_mutex);
++
++	return true;
+ }
+ 
+ static int memcg_hotplug_cpu_dead(unsigned int cpu)
+@@ -2911,8 +2914,7 @@ retry:
+ 	if (mem_cgroup_margin(mem_over_limit) >= nr_pages)
+ 		goto retry;
+ 
+-	if (!drained) {
+-		drain_all_stock(mem_over_limit);
++	if (!drained && drain_all_stock(mem_over_limit)) {
+ 		drained = true;
+ 		goto retry;
+ 	}
+@@ -5061,8 +5063,7 @@ static ssize_t memory_high_write(struct
+ 		if (memcg_is_dying(memcg))
+ 			break;
+ 
+-		if (!drained) {
+-			drain_all_stock(memcg);
++		if (!drained && drain_all_stock(memcg)) {
+ 			drained = true;
+ 			continue;
+ 		}
+@@ -5119,8 +5120,7 @@ static ssize_t memory_max_write(struct k
+ 		if (memcg_is_dying(memcg))
+ 			break;
+ 
+-		if (!drained) {
+-			drain_all_stock(memcg);
++		if (!drained && drain_all_stock(memcg)) {
+ 			drained = true;
+ 			continue;
+ 		}
+--- a/mm/memcontrol-v1.c~memcg-do-not-skip-draining-completely-on-contention
++++ a/mm/memcontrol-v1.c
+@@ -1457,8 +1457,7 @@ static int mem_cgroup_resize_max(struct
+ 		if (memcg_is_dying(memcg))
+ 			break;
+ 
+-		if (!drained) {
+-			drain_all_stock(memcg);
++		if (!drained && drain_all_stock(memcg)) {
+ 			drained = true;
+ 			continue;
+ 		}
+--- a/mm/memcontrol-v1.h~memcg-do-not-skip-draining-completely-on-contention
++++ a/mm/memcontrol-v1.h
+@@ -18,7 +18,7 @@
+ 	     iter != NULL;				\
+ 	     iter = mem_cgroup_iter(root, iter, NULL))
+ 
+-void drain_all_stock(struct mem_cgroup *root_memcg);
++bool drain_all_stock(struct mem_cgroup *root_memcg);
+ 
+ int memory_stat_show(struct seq_file *m, void *v);
+ 
+_
