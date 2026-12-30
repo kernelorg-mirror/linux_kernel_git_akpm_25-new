@@ -1,0 +1,422 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: mm/memcontrol: split MEMCG_CHARGE_BATCH by use
+Date: Tue, 29 Dec 2026 15:52:43 -0800
+
+After "mm/memcontrol: reduce premature OOM kills on 64K-page kernels
+with many CPUs", try_charge_memcg() uses MEMCG_STOCK_HIGH to size the
+initial charge.  MEMCG_CHARGE_BATCH no longer determines how many
+pages we charge.
+
+Give the statistics update threshold its own name, MEMCG_STAT_BATCH,
+so that changing it won't affect reclaim or throttling.
+
+Use MEMCG_RECLAIM_BATCH for memory.high reclaim and throttling and
+for the reclaim target in bpf_proactive_reclaim().  The latter was
+deliberately chosen to match high_work_func() in 48ea1ba704aa
+("mm/bpf: Add bpf_proactive_reclaim kfunc").
+
+Keep both constants at 64 and put them in a header which the cgroup
+selftests can include directly.  Share the stock size in bytes.
+The kernel uses PAGE_SHIFT to keep MEMCG_STOCK_HIGH a compile-time
+constant.  test_kmem gets the page size from sysconf().  Both use a
+minimum of two pages per slot.
+
+test_kmem compares memory.current with the sum of several memory.stat
+entries.  Allow for a full stock slot per CPU, including the case
+where every slot is full.  On 64K-page kernels this reduces the
+allowance from 4MB to 256KB per CPU.  The amount of memory which
+test_memcontrol allocates to trigger a stats flush is unchanged.
+
+Reading memory.stat does not necessarily flush pending updates.  With
+64K pages the stock holds only four pages per CPU, but the statistics
+flush threshold is still 64 updates per CPU.  Stale counters can
+therefore cause a spurious failure even with the stock allowance.
+
+If the comparison fails in test_kmem_memcg_deletion() or
+test_percpu_basic(), reread memory.current and all the relevant
+memory.stat entries for up to four seconds.  This gives the periodic
+flusher time to run without increasing the permitted discrepancy.
+
+Drop the signed byte check in refill_stock().  The sum of the old
+stock and the refill is computed in an unsigned int.  Only the count
+left in the slot has to fit in a u8, and the existing check on
+MEMCG_STOCK_HIGH covers that.
+
+No change in kernel behaviour is intended.
+
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Suggested-by: Roman Gushchin <roman@kernel.org>
+  Link: https://lore.kernel.org/7ia4zetnrep7.fsf@castle.c.googlers.com
+Cc: Michal Hocko <mhocko@kernel.org>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Muchun Song <muchun.song@linux.dev>
+
+ include/linux/memcontrol-batch.h                                 |   14 +
+ include/linux/memcontrol.h                                       |    8 
+ mm/bpf_memcontrol.c                                              |    4 
+ mm/memcontrol.c                                                  |   33 +--
+ tools/testing/selftests/bpf/prog_tests/cgroup_iter_memcg.c       |    2 
+ tools/testing/selftests/bpf/prog_tests/memcg_proactive_reclaim.c |    4 
+ tools/testing/selftests/cgroup/Makefile                          |    2 
+ tools/testing/selftests/cgroup/lib/include/cgroup_util.h         |    3 
+ tools/testing/selftests/cgroup/test_kmem.c                       |   92 ++++++----
+ tools/testing/selftests/cgroup/test_memcontrol.c                 |    5 
+ 10 files changed, 96 insertions(+), 71 deletions(-)
+
+diff --git a/include/linux/memcontrol-batch.h a/include/linux/memcontrol-batch.h
+new file mode 100644
+--- /dev/null
++++ a/include/linux/memcontrol-batch.h
+@@ -0,0 +1,14 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef _LINUX_MEMCONTROL_BATCH_H
++#define _LINUX_MEMCONTROL_BATCH_H
++
++/* Per-CPU threshold for batching memcg statistics updates. */
++#define MEMCG_STAT_BATCH	64U
++
++/* Reclaim target in pages for memory.high work and BPF proactive reclaim. */
++#define MEMCG_RECLAIM_BATCH	64U
++
++/* Target size of one per-CPU charge stock slot. */
++#define MEMCG_STOCK_BYTES	(256U * 1024)
++
++#endif /* _LINUX_MEMCONTROL_BATCH_H */
+--- a/include/linux/memcontrol.h~mm-memcontrol-split-memcg_charge_batch-by-use
++++ a/include/linux/memcontrol.h
+@@ -15,6 +15,7 @@
+ #include <linux/hardirq.h>
+ #include <linux/jump_label.h>
+ #include <linux/kernel.h>
++#include <linux/memcontrol-batch.h>
+ #include <linux/page_counter.h>
+ #include <linux/vmpressure.h>
+ #include <linux/eventfd.h>
+@@ -355,13 +356,6 @@ struct mem_cgroup {
+ 	struct mem_cgroup_per_node *nodeinfo[];
+ };
+ 
+-/*
+- * size of first charge trial.
+- * TODO: maybe necessary to use big numbers in big irons or dynamic based of the
+- * workload.
+- */
+-#define MEMCG_CHARGE_BATCH 64U
+-
+ extern struct mem_cgroup *root_mem_cgroup;
+ 
+ enum page_memcg_data_flags {
+--- a/mm/bpf_memcontrol.c~mm-memcontrol-split-memcg_charge_batch-by-use
++++ a/mm/bpf_memcontrol.c
+@@ -166,7 +166,7 @@ __bpf_kfunc void bpf_mem_cgroup_flush_st
+  * bpf_proactive_reclaim - proactively reclaim memory from a memory cgroup
+  * @memcg: the target memory cgroup to reclaim from.
+  * @size: the amount of memory to reclaim, in bytes, clamped to
+- *        MEMCG_CHARGE_BATCH.
++ *        MEMCG_RECLAIM_BATCH pages.
+  * @swappiness: the reclaim swappiness, in the range [MIN_SWAPPINESS,
+  *              MAX_SWAPPINESS], or one of the special modes: -1 to use
+  *              the memcg's own swappiness, or SWAPPINESS_ANON_ONLY to
+@@ -197,7 +197,7 @@ __bpf_kfunc long bpf_proactive_reclaim(s
+ 	if (size < PAGE_SIZE)
+ 		return -EINVAL;
+ 
+-	nr_pages = min(size / PAGE_SIZE, (unsigned long)MEMCG_CHARGE_BATCH);
++	nr_pages = min(size / PAGE_SIZE, (unsigned long)MEMCG_RECLAIM_BATCH);
+ 
+ 	nr_reclaimed = try_to_free_mem_cgroup_pages(memcg, nr_pages, GFP_KERNEL,
+ 						    MEMCG_RECLAIM_MAY_SWAP |
+--- a/mm/memcontrol.c~mm-memcontrol-split-memcg_charge_batch-by-use
++++ a/mm/memcontrol.c
+@@ -763,8 +763,8 @@ static unsigned long *memcg_events_local
+  *    rstat update tree grow unbounded.
+  *
+  * 2) Flush the stats synchronously on reader side only when there are more than
+- *    (MEMCG_CHARGE_BATCH * nr_cpus) update events. Though this optimization
+- *    will let stats be out of sync by at most (MEMCG_CHARGE_BATCH * nr_cpus) but
++ *    (MEMCG_STAT_BATCH * nr_cpus) update events. Though this optimization
++ *    will let stats be out of sync by at most (MEMCG_STAT_BATCH * nr_cpus) but
+  *    only for 2 seconds due to (1).
+  */
+ static void flush_memcg_stats_dwork(struct work_struct *w);
+@@ -776,7 +776,7 @@ static u64 flush_last_time;
+ static bool memcg_vmstats_needs_flush(struct memcg_vmstats *vmstats)
+ {
+ 	return atomic_long_read(&vmstats->stats_updates) >
+-		MEMCG_CHARGE_BATCH * num_online_cpus();
++		MEMCG_STAT_BATCH * num_online_cpus();
+ }
+ 
+ static inline void memcg_rstat_updated(struct mem_cgroup *memcg, long val,
+@@ -803,7 +803,7 @@ static inline void memcg_rstat_updated(s
+ 
+ 		stats_updates = this_cpu_add_return(statc_pcpu->stats_updates,
+ 						    abs(val));
+-		if (stats_updates < MEMCG_CHARGE_BATCH)
++		if (stats_updates < MEMCG_STAT_BATCH)
+ 			continue;
+ 
+ 		stats_updates = this_cpu_xchg(statc_pcpu->stats_updates, 0);
+@@ -2107,11 +2107,10 @@ void mem_cgroup_print_oom_group(struct m
+  * trimmed, and it is trimmed down to MEMCG_STOCK_LOW rather than emptied.
+  *
+  * A slot's charge is in memory.current but is not in use, and every CPU can
+- * hold one for the same memcg. So size the slot in bytes: 256KB, which is
+- * MEMCG_CHARGE_BATCH pages when pages are 4K. MEMCG_STOCK_LOW must not be
+- * zero.
++ * hold one for the same memcg. Use a minimum of two pages
++ * so that MEMCG_STOCK_LOW is nonzero.
+  */
+-#define MEMCG_STOCK_HIGH	MAX(SZ_256K >> PAGE_SHIFT, 2U)
++#define MEMCG_STOCK_HIGH	MAX(MEMCG_STOCK_BYTES >> PAGE_SHIFT, 2U)
+ #define MEMCG_STOCK_LOW		(MEMCG_STOCK_HIGH / 2)
+ 
+ #define FLUSHING_CACHED_CHARGE	0
+@@ -2300,12 +2299,7 @@ static void refill_stock(struct mem_cgro
+ 	int empty_slot = -1;
+ 	int i;
+ 
+-	/*
+-	 * nr_pages[] is a uint8_t and a slot's count is capped at
+-	 * MEMCG_STOCK_HIGH. Raising MEMCG_CHARGE_BATCH beyond 127 would need
+-	 * more careful handling of nr_pages[] in struct memcg_stock_pcp.
+-	 */
+-	BUILD_BUG_ON(MEMCG_CHARGE_BATCH > S8_MAX);
++	/* Each slot stores its page count in a u8. */
+ 	BUILD_BUG_ON(MEMCG_STOCK_HIGH > U8_MAX);
+ 
+ 	VM_WARN_ON_ONCE(mem_cgroup_is_root(memcg));
+@@ -2515,7 +2509,7 @@ static void high_work_func(struct work_s
+ 	memcg = container_of(work, struct mem_cgroup, high_work);
+ 	if (!css_tryget_online(&memcg->css))
+ 		return;
+-	reclaim_high(memcg, MEMCG_CHARGE_BATCH, GFP_KERNEL);
++	reclaim_high(memcg, MEMCG_RECLAIM_BATCH, GFP_KERNEL);
+ 	css_put(&memcg->css);
+ }
+ 
+@@ -2658,10 +2652,9 @@ static u64 calculate_high_delay(unsigned
+ 	 * N-sized allocations are throttled approximately the same as one
+ 	 * 4N-sized allocation.
+ 	 *
+-	 * MEMCG_CHARGE_BATCH pages is nominal, so work out how much smaller or
+-	 * larger the current charge patch is than that.
++	 * Scale the delay relative to a charge of MEMCG_RECLAIM_BATCH pages.
+ 	 */
+-	return penalty_jiffies * nr_pages / MEMCG_CHARGE_BATCH;
++	return penalty_jiffies * nr_pages / MEMCG_RECLAIM_BATCH;
+ }
+ 
+ /*
+@@ -2820,7 +2813,7 @@ static void memcg_enforce_high(struct me
+ 	 * found no new overage. Handle it now if this charge can block, to limit
+ 	 * overrun while the task remains in the kernel.
+ 	 */
+-	if (current->memcg_nr_pages_over_high > MEMCG_CHARGE_BATCH &&
++	if (current->memcg_nr_pages_over_high > MEMCG_RECLAIM_BATCH &&
+ 	    gfpflags_allow_blocking(gfp_mask))
+ 		__mem_cgroup_handle_over_high(gfp_mask);
+ }
+@@ -6031,7 +6024,7 @@ int __init mem_cgroup_init(void)
+ 	 * to work fine, we should make sure that the overfill threshold can't
+ 	 * exceed S32_MAX / PAGE_SIZE.
+ 	 */
+-	BUILD_BUG_ON(MEMCG_CHARGE_BATCH > S32_MAX / PAGE_SIZE);
++	BUILD_BUG_ON(MEMCG_STAT_BATCH > S32_MAX / PAGE_SIZE);
+ 
+ 	memcg_struct_check();
+ 
+--- a/tools/testing/selftests/bpf/prog_tests/cgroup_iter_memcg.c~mm-memcontrol-split-memcg_charge_batch-by-use
++++ a/tools/testing/selftests/bpf/prog_tests/cgroup_iter_memcg.c
+@@ -13,7 +13,7 @@
+ /*
+  * memcg stats are cached per-cpu and only become visible once the periodic
+  * flusher runs (FLUSH_TIME, 2s), or once pending updates cross
+- * MEMCG_CHARGE_BATCH * num_online_cpus(). That threshold grows with the CPU
++ * MEMCG_STAT_BATCH * num_online_cpus(). That threshold grows with the CPU
+  * count, so on a large machine a single pass does not reach it and
+  * bpf_mem_cgroup_flush_stats() returns without flushing anything. Retry for
+  * long enough to cover a flusher cycle.
+--- a/tools/testing/selftests/bpf/prog_tests/memcg_proactive_reclaim.c~mm-memcontrol-split-memcg_charge_batch-by-use
++++ a/tools/testing/selftests/bpf/prog_tests/memcg_proactive_reclaim.c
+@@ -13,8 +13,8 @@
+ /*
+  * Large enough that a single reclaim pass cannot come close to it, so that
+  * "reclaimed less than was asked for" is not page-size noise: one pass is
+- * capped at MEMCG_CHARGE_BATCH pages, which is 256 KiB on 4K pages but 4 MiB
+- * on 64K pages.
++ * given a target of at most MEMCG_RECLAIM_BATCH pages (256 KiB on 4K
++ * pages, 4 MiB on 64K pages).
+  */
+ #define FILE_SIZE (32 * 1024 * 1024UL)
+ #define BUF_SIZE (64 * 1024)
+--- a/tools/testing/selftests/cgroup/lib/include/cgroup_util.h~mm-memcontrol-split-memcg_charge_batch-by-use
++++ a/tools/testing/selftests/cgroup/lib/include/cgroup_util.h
+@@ -24,9 +24,6 @@ typedef int64_t s64;
+ 
+ #define DEFAULT_WAIT_INTERVAL_US (100 * 1000) /* 100 ms */
+ 
+-/* from include/linux/memcontrol.h, which userspace cannot include */
+-#define MEMCG_CHARGE_BATCH	64
+-
+ /*
+  * Checks if two given values differ by less than err% of their sum.
+  */
+--- a/tools/testing/selftests/cgroup/Makefile~mm-memcontrol-split-memcg_charge_batch-by-use
++++ a/tools/testing/selftests/cgroup/Makefile
+@@ -19,8 +19,10 @@ TEST_GEN_PROGS += test_pids
+ TEST_GEN_PROGS += test_zswap
+ 
+ LOCAL_HDRS += $(selfdir)/clone3/clone3_selftests.h $(selfdir)/pidfd/pidfd.h
++LOCAL_HDRS += $(top_srcdir)/include/linux/memcontrol-batch.h
+ 
+ include ../lib.mk
++CFLAGS += -iquote $(top_srcdir)/include
+ include lib/libcgroup.mk
+ 
+ $(OUTPUT)/test_core: $(LIBCGROUP_O)
+--- a/tools/testing/selftests/cgroup/test_kmem.c~mm-memcontrol-split-memcg_charge_batch-by-use
++++ a/tools/testing/selftests/cgroup/test_kmem.c
+@@ -14,19 +14,29 @@
+ #include <sys/sysinfo.h>
+ #include <pthread.h>
+ 
++#include "linux/memcontrol-batch.h"
+ #include "kselftest.h"
+ #include "cgroup_util.h"
+ 
++#define KMEM_DEAD_WAIT_RETRIES        80
+ 
+ /*
+- * Memory cgroup charging is performed using percpu batches 64 pages
+- * big (look at MEMCG_CHARGE_BATCH), whereas memory.stat is exact. So
+- * the maximum discrepancy between charge and vmstat entries is number
+- * of cpus multiplied by 64 pages.
++ * A memory.stat read need not flush pending updates.  Allow four seconds
++ * for the periodic flusher, which normally runs every two seconds.
+  */
+-#define MAX_VMSTAT_ERROR (sysconf(_SC_PAGESIZE) * MEMCG_CHARGE_BATCH * get_nprocs())
++#define KMEM_STAT_RETRIES (4 * USEC_PER_SEC / DEFAULT_WAIT_INTERVAL_US)
+ 
+-#define KMEM_DEAD_WAIT_RETRIES        80
++/* Allow for one full stock slot per CPU in memory.current. */
++static s64 max_vmstat_error(void)
++{
++	s64 page_size = sysconf(_SC_PAGESIZE);
++	s64 pages = MEMCG_STOCK_BYTES / page_size;
++
++	/* Match the two-page minimum in MEMCG_STOCK_HIGH. */
++	if (pages < 2)
++		pages = 2;
++	return page_size * pages * get_nprocs();
++}
+ 
+ static int alloc_dcache(const char *cgroup, void *arg)
+ {
+@@ -184,26 +194,32 @@ static int test_kmem_memcg_deletion(cons
+ 	if (cg_run_in_subcgroups(parent, alloc_kmem_smp, NULL, 100))
+ 		goto cleanup;
+ 
+-	current = cg_read_s64(parent, "memory.current");
+-	anon = cg_read_key_s64(parent, "memory.stat", "anon ");
+-	file = cg_read_key_s64(parent, "memory.stat", "file ");
+-	kernel = cg_read_key_s64(parent, "memory.stat", "kernel ");
+-	sock = cg_read_key_s64(parent, "memory.stat", "sock ");
+-	if (current < 0 || anon < 0 || file < 0 || kernel < 0 || sock < 0)
+-		goto cleanup;
+-
+-	sum = anon + file + kernel + sock;
+-	if (llabs(sum - current) < MAX_VMSTAT_ERROR) {
+-		ret = KSFT_PASS;
+-	} else {
+-		printf("memory.current = %" PRId64 "\n", current);
+-		printf("anon + file + kernel + sock = %" PRId64 "\n", sum);
+-		printf("anon = %" PRId64 "\n", anon);
+-		printf("file = %" PRId64 "\n", file);
+-		printf("kernel = %" PRId64 "\n", kernel);
+-		printf("sock = %" PRId64 "\n", sock);
++	for (int retry = 0; ; retry++) {
++		current = cg_read_s64(parent, "memory.current");
++		anon = cg_read_key_s64(parent, "memory.stat", "anon ");
++		file = cg_read_key_s64(parent, "memory.stat", "file ");
++		kernel = cg_read_key_s64(parent, "memory.stat", "kernel ");
++		sock = cg_read_key_s64(parent, "memory.stat", "sock ");
++		if (current < 0 || anon < 0 || file < 0 || kernel < 0 || sock < 0)
++			goto cleanup;
++
++		sum = anon + file + kernel + sock;
++		if (llabs(sum - current) <= max_vmstat_error()) {
++			ret = KSFT_PASS;
++			goto cleanup;
++		}
++		if (retry == KMEM_STAT_RETRIES)
++			break;
++		usleep(DEFAULT_WAIT_INTERVAL_US);
+ 	}
+ 
++	printf("memory.current = %" PRId64 "\n", current);
++	printf("anon + file + kernel + sock = %" PRId64 "\n", sum);
++	printf("anon = %" PRId64 "\n", anon);
++	printf("file = %" PRId64 "\n", file);
++	printf("kernel = %" PRId64 "\n", kernel);
++	printf("sock = %" PRId64 "\n", sock);
++
+ cleanup:
+ 	cg_destroy(parent);
+ 	free(parent);
+@@ -382,17 +398,25 @@ static int test_percpu_basic(const char
+ 		free(child);
+ 	}
+ 
+-	current = cg_read_s64(parent, "memory.current");
+-	percpu = cg_read_key_s64(parent, "memory.stat", "percpu ");
+-	slab = cg_read_key_s64(parent, "memory.stat", "slab ");
++	for (int retry = 0; ; retry++) {
++		current = cg_read_s64(parent, "memory.current");
++		percpu = cg_read_key_s64(parent, "memory.stat", "percpu ");
++		slab = cg_read_key_s64(parent, "memory.stat", "slab ");
++		if (current < 0 || percpu < 0 || slab < 0)
++			break;
++		if (current > 0 && percpu > 0 &&
++		    llabs(current - (percpu + slab)) <= max_vmstat_error()) {
++			ret = KSFT_PASS;
++			goto cleanup_children;
++		}
++		if (retry == KMEM_STAT_RETRIES)
++			break;
++		usleep(DEFAULT_WAIT_INTERVAL_US);
++	}
+ 
+-	if (current > 0 && percpu > 0 && slab >= 0 &&
+-	    llabs(current - (percpu + slab)) < MAX_VMSTAT_ERROR)
+-		ret = KSFT_PASS;
+-	else
+-		printf("memory.current %" PRId64 "\npercpu %" PRId64 "\nslab %"
+-		       PRId64 "\ndelta %" PRId64 "\n",
+-		       current, percpu, slab, current - (percpu + slab));
++	printf("memory.current %" PRId64 "\npercpu %" PRId64 "\nslab %"
++	       PRId64 "\ndelta %" PRId64 "\n",
++	       current, percpu, slab, current - (percpu + slab));
+ 
+ cleanup_children:
+ 	for (i = 0; i < 1000; i++) {
+--- a/tools/testing/selftests/cgroup/test_memcontrol.c~mm-memcontrol-split-memcg_charge_batch-by-use
++++ a/tools/testing/selftests/cgroup/test_memcontrol.c
+@@ -23,12 +23,13 @@
+ #include <sys/mman.h>
+ #include <sys/sysinfo.h>
+ 
++#include "linux/memcontrol-batch.h"
+ #include "kselftest.h"
+ #include "cgroup_util.h"
+ 
+-/* enough page updates for a memory.stat read to flush, see MAX_VMSTAT_ERROR in test_kmem.c */
++/* Enough page updates for a memory.stat read to flush the stats. */
+ #define MEMCG_FLUSH_BYTES	\
+-	(2 * sysconf(_SC_PAGESIZE) * MEMCG_CHARGE_BATCH * get_nprocs())
++	(2 * sysconf(_SC_PAGESIZE) * MEMCG_STAT_BATCH * get_nprocs())
+ 
+ static bool has_localevents;
+ static bool has_recursiveprot;
+_
