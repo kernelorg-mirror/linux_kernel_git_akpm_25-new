@@ -1,0 +1,85 @@
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: mm/memcontrol: avoid OOM kills while stock drains are pending
+Date: Tue, 29 Dec 2026 23:55:42 -0800
+
+Robert Kolchmeyer reproduced an OOM kill in a container using only
+about 29MB of its 50MB limit [1].  A charging task can exhaust its reclaim
+retries while other CPUs still hold enough unused charge to satisfy
+the allocation.
+
+Michal Hocko proposed calling flush_work() for each relevant page and
+object stock before decrementing the reclaim retry count [2].  If
+either kind of work was flushed, his patch retries the charge without
+consuming a retry.  This can repeat the scan on each unsuccessful
+pass through reclaim.  Completing a work item need not free enough
+charge for this task.
+
+There is also a case where there is no work to wait for.  If a task
+is draining an unrelated memcg, drain_all_stock() can fail its
+mutex_trylock() and queue nothing for the memcg over its limit.
+
+Remember whether the first scan was skipped.  In that case, before
+the last counted retry, scan the CPUs for the memcg which is now over
+its limit.  Do this even if percpu_charge_mutex is still held.  The
+mutex limits concurrent scans.  Each stock already has its own
+FLUSHING_CACHED_CHARGE bit which the scanners test and set atomically
+before requesting a drain.  The actual drain still runs under the
+local lock.
+
+Before the last counted retry this patch waits on
+FLUSHING_CACHED_CHARGE for page stocks holding unused charge for the
+limiting memcg or its descendants.  This avoids a synchronous
+flush_work() dependency on memcg_wq, which lacks WQ_MEM_RECLAIM.
+Object stock drains are still requested but we do not wait for them.
+Wake waiters when the worker clears the bit, when a drain cannot be
+queued or when the CPU goes offline.
+
+Check the available margin before each wait.  Share a 100ms timeout
+across all CPUs.  An unnecessary OOM kill is expensive enough to
+justify giving a delayed worker time to run, but the worker may
+itself be waiting for memory.  A fatal signal ends the wait.
+
+Do not repeat the wait scan if OOM handling restarts reclaim for the
+same charge.  Skip costly allocations and __GFP_RETRY_MAYFAIL charges
+because neither can invoke the memcg OOM killer.
+
+The final scan can overlap other scans.  Remote isolated CPUs are
+still skipped.  A different CPU can return enough charge while the
+task waits for the selected worker, and another task can consume
+returned charge before the retry.
+
+This patch changes the charge path only.  When a blocking write lowers
+memory.max below current usage, memory_max_write() calls
+drain_all_stock() once and does not wait for the remote workers.  If
+reclaim fails, it can still call mem_cgroup_out_of_memory() and kill
+a task while other CPUs hold unused charge.
+
+Five such writes on an emulated ppc64le kernel with 64K pages caused
+no OOM kills.  Those runs used the earlier version of the series with
+a fixed 1ms sleep in try_charge_memcg().
+
+Link: https://lore.kernel.org/20261228175443.1531068-1-rkolchmeyer@google.com [1]
+Link: https://lore.kernel.org/azOARAprF9M7BUnp@tiehlicka [2]
+Cc: Robert Kolchmeyer <rkolchmeyer@google.com>
+Cc: Michal Hocko <mhocko@suse.com>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: Roman Gushchin <roman.gushchin@linux.dev>
+Cc: Shakeel Butt <shakeel.butt@linux.dev>
+Cc: Muchun Song <muchun.song@linux.dev>
+---
+This version has not been built or run.
+
+In an earlier experiment on a 64-CPU x86-64 guest, the charging task
+reached its last counted retry 360-444us after drain_all_stock().  With
+an injected delay of 791us, the first worker returned after 800-843us.
+Without a wait the task was killed in 10/10 runs.  A fixed 1ms sleep
+prevented all ten kills, but with a 5791us delay it failed in 5/5 runs.
+
+In another test an unrelated drain held percpu_charge_mutex for
+three seconds.  The task was killed in both runs with 2MB of its
+own charge still cached.  It survived both runs without the competing
+drain.  This was with the fixed sleep and motivated the final scan.
+
+The 100ms timeout is a precaution against stalled workers.  The
+earlier tests did not establish an optimum timeout or exercise
+concurrent scans with this patch.
