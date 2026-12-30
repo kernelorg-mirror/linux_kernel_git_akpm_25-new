@@ -1,31 +1,31 @@
 From: Andrew Morton <akpm@linux-foundation.org>
 Subject: mm/memcontrol: give stock drain workers time to run before the last retry
-Date: Tue, 29 Dec 2026 19:20:59 -0800
+Date: Tue, 29 Dec 2026 23:28:10 -0800
 
-A task can invoke the memcg OOM killer while other CPUs still hold enough
-unused charges to satisfy its allocation.  drain_all_stock() queues work
-on remote CPUs and returns.  When there is little to reclaim,
-try_charge_memcg() can run through its retries in a fraction of a
-millisecond.
+A task can exhaust its reclaim retries and invoke the memcg OOM killer
+while other CPUs still hold enough unused charge to satisfy the
+allocation.  drain_all_stock() queues work on those CPUs and returns
+without waiting for them to uncharge the pages.
 
-Sleep for 1ms before the last counted retry.  This gives the workers time
-to return unused charges without making the allocating task wait for all
-outstanding stock drains.  With drain work delayed by about 0.8ms, the
-task was killed in ten out of ten runs without the sleep and survived all
-ten with it.
+Before the last counted retry, check for pending page stock drains
+which hold charge for the memcg over its limit or one of its
+descendants.  Wait for the worker to clear FLUSHING_CACHED_CHARGE.
+Wake waiters also if the work cannot be queued or the CPU goes offline.
 
-Skip the sleep for __GFP_RETRY_MAYFAIL charges and for orders above
-PAGE_ALLOC_COSTLY_ORDER.  Neither can invoke the memcg OOM killer.
-Sleeping before falling back to smaller pages increased the time for a THP
-fault at memory.max from about 180us to 1300us.  A failing
-setsockopt(SO_RESERVE_MEM) incurred a similar delay.  Trying several
-large folio sizes in succession compounded the delay.
+Check the available margin before each wait.  Use one 10ms timeout
+across the scan so that a delayed worker cannot stall the allocation
+indefinitely.  A fatal signal ends the wait.  The normal charge retry
+decides whether enough pages were returned.
 
-The sleep costs time even when no drain work is pending.  It does not
-guarantee progress.  Another drain can prevent drain_all_stock() from
-acquiring percpu_charge_mutex, isolated CPUs are skipped and a worker can
-take longer than the sleep.  Another task can also consume the returned
-charge first.
+Do this once per charge, even if the OOM killer makes progress and
+restarts the reclaim retries.  Skip costly allocations and charges
+with __GFP_RETRY_MAYFAIL since neither can invoke the memcg OOM killer.
+
+This costs one extra scan of the online CPUs on the way to OOM.  It
+does not help if drain_all_stock() failed to get percpu_charge_mutex
+and no relevant drain is pending, or if the charge is on an isolated
+CPU.  A different CPU may return enough charge while the task is still
+waiting for the selected worker.
 
 Link: https://lore.kernel.org/20261228175443.1531068-1-rkolchmeyer@google.com
 Link: https://lore.kernel.org/azOARAprF9M7BUnp@tiehlicka
@@ -36,55 +36,14 @@ Cc: Roman Gushchin <roman.gushchin@linux.dev>
 Cc: Shakeel Butt <shakeel.butt@linux.dev>
 Cc: Muchun Song <muchun.song@linux.dev>
 ---
-Testing details
+This version has not been built or run.
 
-The following comparisons use the smaller per-CPU stock throughout.  The
-kernel without the sleep had only the stock size change.  The kernels with
-the sleep also had the stock lookup change.  The initial version slept on
-every last counted retry.  The revised version excluded costly and
-__GFP_RETRY_MAYFAIL charges.
+In an earlier experiment on a 64-CPU x86-64 guest, the charging task
+reached its last counted retry 360-444us after drain_all_stock().  With
+an injected delay of 791us, the first worker returned after 800-843us.
+Without a wait the task was killed in 10/10 runs.  A fixed 1ms sleep
+prevented all ten kills, but with a 5791us delay it failed in 5/5 runs.
 
-On a 64-CPU x86-64 guest with the drain worker artificially delayed, the
-number of runs with an OOM kill was:
-
-    Worker delay    No sleep    Initial sleep    Revised sleep
-      791us          10/10           0/10             0/10
-     5791us             -            5/5              5/5
-
-At 791us the task entered the sleep 360-444us after drain_all_stock().
-The first worker returned after 800-843us.  With a busy loop on the CPU
-holding the stock and no injected worker delay, kills were 1/20, 0/20 and
-1/20 respectively.  This showed no clear difference.
-
-On emulated ppc64le with 64K pages and a 3100us delay, kills fell from 6/6
-without the sleep to 0/6 with the revised sleep.  The task entered the
-sleep after 2717-2978us.  The first worker returned after 3270-3420us.  In
-a separate test with stock on 19 CPUs a 5000us delay still caused 3/3
-kills.
-
-Time at memory.max on x86-64:
-
-    Operation             No sleep    Initial sleep    Revised sleep
-    SO_RESERVE_MEM (us)    177-190        1290            179-188
-    THP fallback (us)      180-194      1301-1307         184-231
-    mTHP fault (ms)           1.22           7.80            1.21
-
-The first two rows used 64 pinned CPUs.  The initial sleep was measured on
-an earlier boot.  The revised THP result included one 231us outlier.  The
-mTHP test used 16 CPUs, orders 4-9, three runs of 60 faults each.
-
-Tracing showed an eight-page charge without __GFP_RETRY_MAYFAIL slept and
-a 16-page charge did not.  All 3451 failed SO_RESERVE_MEM requests
-returned ENOMEM without sleeping.  A nonblocking test allocation at the
-limit failed without sleeping or invoking OOM.
-
-Holding percpu_charge_mutex for three seconds caused 2/2 kills despite 2MB
-of unused charge.  Both controls survived.  With a 50ms pause added after
-the sleep, freeing 16 pages or raising memory.max let the charge succeed
-in 5/5 runs each.  When another task took the freed pages the sleeper was
-killed in 5/5 runs.
-
-In five rounds of cgroup.kill with 64 sleepers, all tasks exited, the
-cgroup was removed and no OOM kill was recorded.  The single-task SIGKILL
-test confirmed exit without a further kill, but did not trace the return
-value of the failing charge.
+Those timings motivated the 10ms timeout.  The timeout is in jiffies
+and is shared by all the CPUs.  No performance or OOM results have
+been collected for the wait_on_bit_timeout() implementation.
