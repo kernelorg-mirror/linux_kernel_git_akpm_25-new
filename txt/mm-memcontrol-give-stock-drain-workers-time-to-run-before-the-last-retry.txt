@@ -1,31 +1,39 @@
 From: Andrew Morton <akpm@linux-foundation.org>
 Subject: mm/memcontrol: give stock drain workers time to run before the last retry
-Date: Tue, 29 Dec 2026 23:28:10 -0800
+Date: Tue, 29 Dec 2026 23:55:42 -0800
 
-A task can exhaust its reclaim retries and invoke the memcg OOM killer
-while other CPUs still hold enough unused charge to satisfy the
-allocation.  drain_all_stock() queues work on those CPUs and returns
-without waiting for them to uncharge the pages.
+A task can invoke the memcg OOM killer while other CPUs still hold
+enough unused charge to satisfy its allocation.  Reclaim can exhaust
+its retries before the remote stock drain workers have run.  Worse,
+if another task is draining an unrelated memcg, drain_all_stock()
+can fail its mutex_trylock() and queue no work at all.
 
-Before the last counted retry, check for pending page stock drains
-which hold charge for the memcg over its limit or one of its
-descendants.  Wait for the worker to clear FLUSHING_CACHED_CHARGE.
-Wake waiters also if the work cannot be queued or the CPU goes offline.
+Remember whether the first scan was skipped.  In that case, before
+the last counted retry, scan the CPUs for the memcg which is now over
+its limit.  Do this even if percpu_charge_mutex is still held.  The
+mutex limits concurrent scans.  Each stock already has its own
+FLUSHING_CACHED_CHARGE bit which the scanners test and set atomically
+before requesting a drain.  The actual drain still runs under the
+local lock.
 
-Check the available margin before each wait.  Use one 10ms timeout
-across the scan so that a delayed worker cannot stall the allocation
-indefinitely.  A fatal signal ends the wait.  The normal charge retry
-decides whether enough pages were returned.
+Whether or not the first scan ran, wait for pending page stock drains
+which can return charges to the limiting memcg or its descendants.
+Wake waiters when the worker clears the bit, when a drain cannot be
+queued or when the CPU goes offline.
 
-Do this once per charge, even if the OOM killer makes progress and
-restarts the reclaim retries.  Skip costly allocations and charges
-with __GFP_RETRY_MAYFAIL since neither can invoke the memcg OOM killer.
+Check the available margin before each wait.  Share a 100ms timeout
+across all CPUs.  An unnecessary OOM kill is expensive enough to
+justify giving a delayed worker time to run, but the worker may
+itself be waiting for memory.  A fatal signal ends the wait.
 
-This costs one extra scan of the online CPUs on the way to OOM.  It
-does not help if drain_all_stock() failed to get percpu_charge_mutex
-and no relevant drain is pending, or if the charge is on an isolated
-CPU.  A different CPU may return enough charge while the task is still
-waiting for the selected worker.
+Do this once per charge, even if OOM handling restarts the reclaim
+retries.  Skip costly allocations and __GFP_RETRY_MAYFAIL charges
+because neither can invoke the memcg OOM killer.
+
+The final scan can overlap other scans.  Remote isolated CPUs are
+still skipped.  A different CPU can return enough charge while the
+task waits for the selected worker, and another task can consume
+returned charge before the retry.
 
 Link: https://lore.kernel.org/20261228175443.1531068-1-rkolchmeyer@google.com
 Link: https://lore.kernel.org/azOARAprF9M7BUnp@tiehlicka
@@ -44,6 +52,11 @@ an injected delay of 791us, the first worker returned after 800-843us.
 Without a wait the task was killed in 10/10 runs.  A fixed 1ms sleep
 prevented all ten kills, but with a 5791us delay it failed in 5/5 runs.
 
-Those timings motivated the 10ms timeout.  The timeout is in jiffies
-and is shared by all the CPUs.  No performance or OOM results have
-been collected for the wait_on_bit_timeout() implementation.
+In another test an unrelated drain held percpu_charge_mutex for
+three seconds.  The task was killed in both runs with 2MB of its
+own charge still cached.  It survived both runs without the competing
+drain.  This was with the fixed sleep and motivated the final scan.
+
+The 100ms timeout is a precaution against stalled workers.  The
+earlier tests did not establish an optimum timeout or exercise
+concurrent scans with this patch.
