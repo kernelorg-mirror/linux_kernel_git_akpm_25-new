@@ -1,42 +1,122 @@
-From: Michal Hocko <mhocko@suse.com>
-Subject: memcg: make MEMCG_CHARGE_BATCH page size aware
-Date: Wed, 30 Dec 2026 10:59:25 +0100
+From: Andrew Morton <akpm@linux-foundation.org>
+Subject: memcg: make the per-CPU charge stock page size aware
+Date: Wed, 30 Dec 2026 15:28:00 -0800
 
-Robert has noticed that their arm64 systems with many cpus cache
-excessively and this is especially noticeable with smaller memcgs. This
-causes a bigger discrepancies between memory.current and memory.stat as
-well as cause early OOMs.
+Patch series "memcg: reduce cached charges on 64K-page kernels".
 
-There is no specific reason to cache 64 pages. This turned out to work
-quite well on typical 4kB page size systems. With 64kB pages this is 4MB
-which is a lot even for systems with moderate number of CPUs.
+Robert Kolchmeyer reported premature memcg OOM kills on a 72-CPU arm64
+machine with 64K pages: per-CPU stocks could reserve up to four MiB
+per CPU [1].  Michal Hocko proposed reducing the stock size, giving
+the memcg drain workqueue a rescuer, and retrying a scan after mutex
+contention [2].
 
-Fix this by making MEMCG_CHARGE_BATCH page size aware and keep the
-current 256kB size so there is no difference on 4kB page size systems.
-Long term we likely want to make this more dynamic.
+Size the stock in bytes while keeping MEMCG_CHARGE_BATCH at 64 pages
+for statistics, proactive BPF reclaim and memory.high.  Preserve the
+workqueue and drain changes, then scale the maximum memory.high sleep
+with the smaller charge size.
 
-Link: https://patch.msgid.link/20261230095927.237372-1-mhocko@kernel.org
-Signed-off-by: Michal Hocko <mhocko@suse.com>
+The smaller stock still changes memory.high handling frequency.
+Small overages can receive too little throttling because the minimum
+sleep threshold remains unchanged.  A successful stock scan does not
+wait for remote drain workers to finish, and a scan can keep losing
+the mutex under sustained contention.
+
+
+This patch (of 4):
+
+Size the per-CPU charge stock at 256 KiB rather than 64 pages, as
+proposed by Michal Hocko [2].  On 64K-page kernels, this reduces
+the stock high watermark from four MiB to four pages.  Keep at
+least two pages per slot so the low watermark cannot be zero.
+
+Leave MEMCG_CHARGE_BATCH at 64 pages.  Reducing it globally caused a
+busy memory.stat reader to flush statistics more frequently.  It also
+reduced the amount of work done by one BPF proactive reclaim call.
+The stock-only change preserves those other uses of
+MEMCG_CHARGE_BATCH.  Measurements are below the cut.
+
+Link: https://lore.kernel.org/20261228175443.1531068-1-rkolchmeyer@google.com [1]
+Link: https://lore.kernel.org/20261230095927.237372-1-mhocko@kernel.org [2]
 Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
 Suggested-by: Robert Kolchmeyer <rkolchmeyer@google.com>
-Cc: stable
+Cc: Michal Hocko <mhocko@kernel.org>
 Cc: Johannes Weiner <hannes@cmpxchg.org>
 Cc: Shakeel Butt <shakeel.butt@linux.dev>
 Cc: Muchun Song <muchun.song@linux.dev>
-Cc: Roman Gushchin <roman@kernel.org>
+Cc: Roman Gushchin <roman.gushchin@linux.dev>
+Cc: <stable@vger.kernel.org>
+---
+Testing on 72-CPU emulated arm64 with 64K pages:
+In an earlier three-way test, an unpatched kernel and this stock-only
+change had 113 reclaimed pages in the same focused BPF test, while
+Michal's global batch change had 57.  A separate powerpc64 test
+measured about 10 versus 160 statistics flushes per second with the
+global change; stock-only retained about ten.  On the four-change
+stack, 72 sparse page faults succeeded; peak memory.current fell
+from 52,428,800 to 18,219,008 bytes compared with the unpatched
+kernel.  Neither endpoint OOM-killed the workers, so avoidance of
+Robert's production OOM was not established.
 
- include/linux/memcontrol.h |    2 +-
- 1 file changed, 1 insertion(+), 1 deletion(-)
+The tested source is identical after folding the two diffs.  The
+effects of "memcg: make MEMCG_CHARGE_BATCH page size aware" and
+"mm/memcontrol: limit page size scaling to the per-CPU charge stock"
+were not separately isolated in the latest run.
 
---- a/include/linux/memcontrol.h~memcg-make-memcg_charge_batch-page-size-aware
-+++ a/include/linux/memcontrol.h
-@@ -360,7 +360,7 @@ struct mem_cgroup {
-  * TODO: maybe necessary to use big numbers in big irons or dynamic based of the
-  * workload.
+ mm/memcontrol.c |   17 +++++++++++------
+ 1 file changed, 11 insertions(+), 6 deletions(-)
+
+--- a/mm/memcontrol.c~memcg-make-memcg_charge_batch-page-size-aware
++++ a/mm/memcontrol.c
+@@ -2104,9 +2104,14 @@ void mem_cgroup_print_oom_group(struct m
+  * Watermarks for a charge stock slot, in the spirit of pcp->high and
+  * pcp->batch: MEMCG_STOCK_HIGH is the high watermark at which a slot is
+  * trimmed, and it is trimmed down to MEMCG_STOCK_LOW rather than emptied.
++ *
++ * A slot's charge is in memory.current but is not in use, and every CPU can
++ * hold one for the same memcg. So size the slot in bytes: 256KB, which is
++ * MEMCG_CHARGE_BATCH pages when pages are 4K. MEMCG_STOCK_LOW must not be
++ * zero.
   */
--#define MEMCG_CHARGE_BATCH 64U
-+#define MEMCG_CHARGE_BATCH (SZ_256K >> PAGE_SHIFT)
+-#define MEMCG_STOCK_LOW		(MEMCG_CHARGE_BATCH / 2)
+-#define MEMCG_STOCK_HIGH	(MEMCG_CHARGE_BATCH)
++#define MEMCG_STOCK_HIGH	MAX(SZ_256K >> PAGE_SHIFT, 2U)
++#define MEMCG_STOCK_LOW		(MEMCG_STOCK_HIGH / 2)
  
- extern struct mem_cgroup *root_mem_cgroup;
+ #define FLUSHING_CACHED_CHARGE	0
+ struct memcg_stock_pcp {
+@@ -2177,7 +2182,7 @@ static bool obj_stock_flush_required(str
+  *
+  * Consume the cached charge if enough nr_pages are present otherwise return
+  * failure. Also return failure for charge request larger than
+- * MEMCG_CHARGE_BATCH or if the local lock is already taken.
++ * MEMCG_STOCK_HIGH or if the local lock is already taken.
+  *
+  * returns true if successful, false otherwise.
+  */
+@@ -2188,7 +2193,7 @@ static bool consume_stock(struct mem_cgr
+ 	bool ret = false;
+ 	int i;
  
-_
+-	if (unlikely(nr_pages > MEMCG_CHARGE_BATCH ||
++	if (unlikely(nr_pages > MEMCG_STOCK_HIGH ||
+ 		     !local_trylock(&memcg_stock.lock)))
+ 		return ret;
+ 
+@@ -2304,7 +2309,7 @@ static void refill_stock(struct mem_cgro
+ 
+ 	VM_WARN_ON_ONCE(mem_cgroup_is_root(memcg));
+ 
+-	if (unlikely(nr_pages > MEMCG_CHARGE_BATCH ||
++	if (unlikely(nr_pages > MEMCG_STOCK_HIGH ||
+ 		     !local_trylock(&memcg_stock.lock))) {
+ 		/*
+ 		 * In case of larger than batch refill or unlikely failure to
+@@ -2822,7 +2827,7 @@ static void memcg_enforce_high(struct me
+ static int try_charge_memcg(struct mem_cgroup *memcg, gfp_t gfp_mask,
+ 			    unsigned int nr_pages)
+ {
+-	unsigned int batch = max(MEMCG_CHARGE_BATCH, nr_pages);
++	unsigned int batch = max(MEMCG_STOCK_HIGH, nr_pages);
+ 	int nr_retries = MAX_RECLAIM_RETRIES;
+ 	struct mem_cgroup *mem_over_limit;
+ 	struct page_counter *counter;
